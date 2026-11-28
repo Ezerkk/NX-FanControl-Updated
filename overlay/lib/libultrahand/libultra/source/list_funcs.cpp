@@ -14,14 +14,14 @@
  *   of the project's documentation and must remain intact.
  * 
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2024 ppkantorski
+ *  Copyright (c) 2023-2026 ppkantorski
  ********************************************************************************/
 
 #include <list_funcs.hpp>
 #include <mutex>
 
 namespace ult {
-    const std::string UNABLE_TO_OPEN_FILE = "Unable to open file: ";
+    static constexpr const char* UNABLE_TO_OPEN_FILE = "Unable to open file: ";
 
     // Thread-safe file access mutex
     static std::mutex file_access_mutex;
@@ -84,13 +84,12 @@ namespace ult {
         }
     }
     
-        
-    // Function to read file into a vector of strings with optional cap
-    std::vector<std::string> readListFromFile(const std::string& filePath, size_t maxLines) {
+    
+    // Function to read file into a vector of strings with optional cap and newline preservation
+    std::vector<std::string> readListFromFile(const std::string& filePath, size_t maxLines, bool preserveNewlines) {
         std::lock_guard<std::mutex> lock(file_access_mutex);
         std::vector<std::string> lines;
-    
-    #if !USING_FSTREAM_DIRECTIVE
+        
         FILE* file = fopen(filePath.c_str(), "r");
         if (!file) {
             #if USING_LOGGING_DIRECTIVE
@@ -109,47 +108,25 @@ namespace ult {
                 break;
             }
             
-            // More efficient newline removal
-            len = strlen(buffer);
-            if (len > 0 && buffer[len - 1] == '\n') {
-                buffer[len - 1] = '\0';
-                --len;
-                // Also remove carriage return if present
-                if (len > 0 && buffer[len - 1] == '\r') {
+            if (preserveNewlines) {
+                // Keep the line as-is, including newlines
+                lines.emplace_back(buffer);
+            } else {
+                // Remove newlines
+                len = strlen(buffer);
+                if (len > 0 && buffer[len - 1] == '\n') {
                     buffer[len - 1] = '\0';
+                    --len;
+                    // Also remove carriage return if present
+                    if (len > 0 && buffer[len - 1] == '\r') {
+                        buffer[len - 1] = '\0';
+                    }
                 }
+                lines.emplace_back(buffer);
             }
-            
-            lines.emplace_back(buffer);
         }
     
         fclose(file);
-    #else
-        std::ifstream file(filePath);
-        if (!file.is_open()) {
-            #if USING_LOGGING_DIRECTIVE
-            logMessage(UNABLE_TO_OPEN_FILE + filePath);
-            #endif
-            return lines;
-        }
-    
-        std::string line;
-        while (std::getline(file, line)) {
-            // Check cap before adding
-            if (maxLines > 0 && lines.size() >= maxLines) {
-                break;
-            }
-            
-            // Remove carriage return if present (getline removes \n but not \r)
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            
-            lines.emplace_back(std::move(line));
-        }
-    
-        file.close();
-    #endif
     
         return lines;
     }
@@ -159,7 +136,6 @@ namespace ult {
     std::string getEntryFromListFile(const std::string& listPath, size_t listIndex) {
         std::lock_guard<std::mutex> lock(file_access_mutex);
         
-    #if !USING_FSTREAM_DIRECTIVE
         FILE* file = fopen(listPath.c_str(), "r");
         if (!file) {
             #if USING_LOGGING_DIRECTIVE
@@ -197,33 +173,6 @@ namespace ult {
         }
         
         return std::string(buffer);
-    
-    #else
-        std::ifstream file(listPath);
-        if (!file.is_open()) {
-            #if USING_LOGGING_DIRECTIVE
-            logMessage(UNABLE_TO_OPEN_FILE + listPath);
-            #endif
-            return "";
-        }
-    
-        std::string line;
-        
-        // Skip lines until reaching the desired index
-        for (size_t i = 0; i < listIndex; ++i) {
-            if (!std::getline(file, line)) {
-                return ""; // Index out of bounds
-            }
-        }
-        
-        // Read the target line
-        if (!std::getline(file, line)) {
-            return ""; // Index out of bounds
-        }
-    
-        file.close();
-        return line;
-    #endif
     }
 
 
@@ -282,11 +231,10 @@ namespace ult {
     
     
     // Function to read file into a set of strings
-    std::unordered_set<std::string> readSetFromFile(const std::string& filePath) {
+    std::unordered_set<std::string> readSetFromFile(const std::string& filePath, const std::string& packagePath) {
         std::lock_guard<std::mutex> lock(file_access_mutex);
         std::unordered_set<std::string> lines;
-    
-    #if !USING_FSTREAM_DIRECTIVE
+        
         FILE* file = fopen(filePath.c_str(), "r");
         if (!file) {
             #if USING_LOGGING_DIRECTIVE
@@ -304,26 +252,15 @@ namespace ult {
             if (len > 0 && buffer[len - 1] == '\n') {
                 buffer[len - 1] = '\0';
             }
-            lines.insert(buffer);
-        }
-    
-        fclose(file);
-    #else
-        std::ifstream file(filePath);
-        if (!file.is_open()) {
-            #if USING_LOGGING_DIRECTIVE
-            logMessage(UNABLE_TO_OPEN_FILE + filePath);
-            #endif
-            return lines;
-        }
-    
-        std::string line;
-        while (std::getline(file, line)) {
+            
+            std::string line = buffer;
+            if (!packagePath.empty()) {
+                preprocessPath(line, packagePath);
+            }
             lines.insert(std::move(line));
         }
     
-        file.close();
-    #endif
+        fclose(file);
     
         return lines;
     }
@@ -333,7 +270,6 @@ namespace ult {
     void writeSetToFile(const std::unordered_set<std::string>& fileSet, const std::string& filePath) {
         std::lock_guard<std::mutex> lock(file_access_mutex);
         
-    #if !USING_FSTREAM_DIRECTIVE
         FILE* file = fopen(filePath.c_str(), "w");
         if (!file) {
             #if USING_LOGGING_DIRECTIVE
@@ -347,72 +283,41 @@ namespace ult {
         }
     
         fclose(file);
-    #else
-        std::ofstream file(filePath);
-        if (!file.is_open()) {
-            #if USING_LOGGING_DIRECTIVE
-            logMessage(UNABLE_TO_OPEN_FILE + filePath);
-            #endif
-            return;
-        }
-        
-        for (const auto& entry : fileSet) {
-            file << entry << '\n';
-        }
-        
-        file.close();
-    #endif
     }
 
     // Helper function for streaming comparison
-    void streamCompareAndWrite(const std::string& streamFilePath, 
-                              const std::unordered_set<std::string>& compareSet, 
-                              const std::string& outputTxtFilePath) {
-        std::lock_guard<std::mutex> lock(file_access_mutex);
-        
-    #if !USING_FSTREAM_DIRECTIVE
-        FILE* streamFile = fopen(streamFilePath.c_str(), "r");
-        if (!streamFile) return;
-        
-        FILE* outputFile = fopen(outputTxtFilePath.c_str(), "w");
-        if (!outputFile) {
-            fclose(streamFile);
-            return;
-        }
-        
-        static constexpr size_t BUFFER_SIZE = 8192;
-        char buffer[BUFFER_SIZE];
-        size_t len;
-        
-        while (fgets(buffer, BUFFER_SIZE, streamFile)) {
-            len = strlen(buffer);
-            if (len > 0 && buffer[len - 1] == '\n') {
-                buffer[len - 1] = '\0';
-            }
-            
-            if (compareSet.count(std::string(buffer))) {
-                fprintf(outputFile, "%s\n", buffer);
-            }
-        }
-        
-        fclose(streamFile);
-        fclose(outputFile);
-        
-    #else
-        std::ifstream streamFile(streamFilePath);
-        if (!streamFile.is_open()) return;
-        
-        std::ofstream outputFile(outputTxtFilePath);
-        if (!outputFile.is_open()) return;
-        
-        std::string line;
-        while (std::getline(streamFile, line)) {
-            if (compareSet.count(line)) {
-                outputFile << line << '\n';
-            }
-        }
-    #endif
-    }
+    //static void streamCompareAndWrite(const std::string& streamFilePath, 
+    //                          const std::unordered_set<std::string>& compareSet, 
+    //                          const std::string& outputTxtFilePath) {
+    //    std::lock_guard<std::mutex> lock(file_access_mutex);
+    //    
+    //    FILE* streamFile = fopen(streamFilePath.c_str(), "r");
+    //    if (!streamFile) return;
+    //    
+    //    FILE* outputFile = fopen(outputTxtFilePath.c_str(), "w");
+    //    if (!outputFile) {
+    //        fclose(streamFile);
+    //        return;
+    //    }
+    //    
+    //    static constexpr size_t BUFFER_SIZE = 8192;
+    //    char buffer[BUFFER_SIZE];
+    //    size_t len;
+    //    
+    //    while (fgets(buffer, BUFFER_SIZE, streamFile)) {
+    //        len = strlen(buffer);
+    //        if (len > 0 && buffer[len - 1] == '\n') {
+    //            buffer[len - 1] = '\0';
+    //        }
+    //        
+    //        if (compareSet.count(std::string(buffer))) {
+    //            fprintf(outputFile, "%s\n", buffer);
+    //        }
+    //    }
+    //    
+    //    fclose(streamFile);
+    //    fclose(outputFile);
+    //}
     
     // Function to compare two file lists and save duplicates to an output file
     void compareFilesLists(const std::string& txtFilePath1, const std::string& txtFilePath2, const std::string& outputTxtFilePath) {
@@ -464,7 +369,6 @@ namespace ult {
             
             std::lock_guard<std::mutex> lock(file_access_mutex);
             
-    #if !USING_FSTREAM_DIRECTIVE
             FILE* file = fopen(filePath.c_str(), "r");
             if (!file) {
                 #if USING_LOGGING_DIRECTIVE
@@ -488,24 +392,6 @@ namespace ult {
             }
             fclose(file);
             
-    #else
-            std::ifstream file(filePath);
-            if (!file.is_open()) {
-                #if USING_LOGGING_DIRECTIVE
-                logMessage(UNABLE_TO_OPEN_FILE + filePath);
-                #endif
-                continue;
-            }
-            
-            std::string line;
-            while (std::getline(file, line) && !targetLines.empty()) { // Early exit!
-                auto it = targetLines.find(line);
-                if (it != targetLines.end()) {
-                    duplicates.emplace(std::move(*it)); // Move instead of copy
-                    targetLines.erase(it);
-                }
-            }
-    #endif
             filePath = "";  // Clear after processing - reduces vector memory footprint
         }
         

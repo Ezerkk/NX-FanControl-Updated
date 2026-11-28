@@ -15,7 +15,7 @@
  *   of the project's documentation and must remain intact.
  * 
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2024 ppkantorski
+ *  Copyright (c) 2023-2026 ppkantorski
  ********************************************************************************/
 
 #include "string_funcs.hpp"
@@ -46,7 +46,6 @@ namespace ult {
     float stof(const std::string& str) {
         return strtof(str.c_str(), nullptr);
     }
-
 
     // Mimics std::getline() with a delimiter
     bool StringStream::getline(std::string& output, char delimiter) {
@@ -205,45 +204,17 @@ namespace ult {
      * @return The string with quotes removed.
      */
     void removeQuotes(std::string& str) {
-        if (str.size() >= 2) {
+        const size_t len = str.size();
+        if (len >= 2) {
             const char front = str[0];
-            const char back = str[str.size() - 1];
+            const char back = str[len - 1];
+            
             if ((front == '\'' && back == '\'') || (front == '"' && back == '"')) {
-                str.erase(0, 1);
-                str.pop_back();
+                std::memmove(&str[0], &str[1], len - 2);
+                str.resize(len - 2);
             }
         }
     }
-    
-    
-    /**
-     * @brief Replaces multiple consecutive slashes with a single slash in a string.
-     *
-     * This function replaces sequences of two or more consecutive slashes with a single slash in the input string.
-     *
-     * @param input The input string to process.
-     * @return The string with multiple slashes replaced.
-     */
-    std::string replaceMultipleSlashes(const std::string& input) {
-        std::string output;
-        output.reserve(input.size()); // Reserve space for the output string
-        
-        bool previousSlash = false;
-        for (char c : input) {
-            if (c == '/') {
-                if (!previousSlash) {
-                    output.push_back(c);
-                }
-                previousSlash = true;
-            } else {
-                output.push_back(c);
-                previousSlash = false;
-            }
-        }
-        
-        return output;
-    }
-    
     
     
     /**
@@ -259,69 +230,62 @@ namespace ult {
     void preprocessPath(std::string& path, const std::string& packagePath) {
         removeQuotes(path);
         
-        // In-place multiple slash removal - no temporary string creation
-        if (!path.empty()) {
-            size_t writePos = 0;
-            bool previousSlash = false;
-            
-            for (size_t i = 0; i < path.length(); ++i) {
-                if (path[i] == '/') {
-                    if (!previousSlash) {
-                        path[writePos++] = path[i];
-                    }
+        if (path.empty())
+            return;
+        
+        // In-place multiple slash removal
+        size_t writePos = 0;
+        bool previousSlash = false;
+        
+        for (size_t i = 0, len = path.length(); i < len; ++i) {
+            const char c = path[i];
+            if (c == '/') {
+                if (!previousSlash) {
+                    path[writePos++] = '/';
                     previousSlash = true;
-                } else {
-                    path[writePos++] = path[i];
-                    previousSlash = false;
                 }
+            } else {
+                path[writePos++] = c;
+                previousSlash = false;
             }
-            path.resize(writePos);
         }
+        path.resize(writePos);
     
-        // First handle "./" replacement if present
+        // Handle "./" replacement if present
         if (!packagePath.empty() && path.length() >= 2 && path[0] == '.' && path[1] == '/') {
-            // Handle "./" - replace with packagePath
             path.replace(0, 2, packagePath);
         }
         
-        size_t dotDotPos, lastSlash;
-        std::string beforeDotDot;
-
-        // Then handle any "../" sequences that may exist anywhere in the path
-        while (!path.empty()) {
-            dotDotPos = path.find("../");
-            if (dotDotPos == std::string::npos) {
-                break; // No more "../" sequences found
+        // Handle "../" sequences
+        size_t dotDotPos;
+        size_t searchEnd;
+        while ((dotDotPos = path.find("../")) != std::string::npos) {
+            // Check if there's a trailing slash before "../"
+            searchEnd = dotDotPos;
+            if (searchEnd > 0 && path[searchEnd - 1] == '/') {
+                --searchEnd;
             }
             
-            // Found "../" sequence at dotDotPos
-            beforeDotDot = path.substr(0, dotDotPos);
+            // Find the previous slash
+            const size_t lastSlash = (searchEnd > 0) ? path.rfind('/', searchEnd - 1) : std::string::npos;
             
-            // Remove trailing slash from the part before "../"
-            if (!beforeDotDot.empty() && beforeDotDot.back() == '/') {
-                beforeDotDot.pop_back();
-            }
-            
-            // Go up one level
-            lastSlash = beforeDotDot.find_last_of('/');
             if (lastSlash != std::string::npos) {
-                beforeDotDot = beforeDotDot.substr(0, lastSlash + 1);
+                // Erase from after lastSlash to after "../"
+                path.erase(lastSlash + 1, dotDotPos + 3 - lastSlash - 1);
             } else {
-                // No slash found, we're at root level
-                beforeDotDot = "/";
+                // No slash found, replace with root
+                path.erase(0, dotDotPos);
+                path.insert(0, "/");
             }
-            
-            // Replace the path up to and including this "../" with the resolved path
-            path = beforeDotDot + path.substr(dotDotPos + 3);
         }
     
-        // Direct character comparison instead of substr() for sdmc: prefix
+        // Check for sdmc: prefix
         if (path.length() < 5 || 
             path[0] != 's' || path[1] != 'd' || path[2] != 'm' || path[3] != 'c' || path[4] != ':') {
             path.insert(0, "sdmc:");
         }
     }
-
+    
     
     /**
      * @brief Preprocesses a URL string by adding "https://" prefix.
@@ -332,11 +296,16 @@ namespace ult {
      */
     void preprocessUrl(std::string& path) {
         removeQuotes(path);
-        if ((path.compare(0, 7, "http://") == 0) || (path.compare(0, 8, "https://") == 0)) {
-            return; // No need to modify the string if it already has a prefix
-        } else {
-            path = "https://" + path; // Prepend "https://"
+        
+        if (path.size() >= 7 && path[0] == 'h' && path[1] == 't' && 
+            path[2] == 't' && path[3] == 'p') {
+            if ((path.size() >= 8 && path[4] == 's' && path[5] == ':') ||
+                (path[4] == ':')) {
+                return;
+            }
         }
+        
+        path.insert(0, "https://");
     }
     
     /**
@@ -347,7 +316,7 @@ namespace ult {
      * @param filename The input filename from which to drop the extension, passed by reference and modified in-place.
      */
     void dropExtension(std::string& filename) {
-        const size_t lastDotPos = filename.find_last_of('.');  // Single char instead of string
+        const size_t lastDotPos = filename.rfind('.');
         if (lastDotPos != std::string::npos) {
             filename.resize(lastDotPos);
         }
@@ -371,14 +340,22 @@ namespace ult {
     
     // Helper function to check if a string is a valid integer
     bool isValidNumber(const std::string& str) {
-        if (str.empty() || ((str[0] != '-') && !std::isdigit(str[0])) || (str[0] == '-' && str.size() == 1)) {
+        if (str.empty()) {
             return false;
         }
-        for (size_t i = 1; i < str.size(); ++i) {
-            if (!std::isdigit(str[i])) {
+        
+        size_t start = 0;
+        if (str[0] == '-' || str[0] == '+') {
+            if (str.length() == 1) return false;
+            start = 1;
+        }
+        
+        for (size_t i = start; i < str.length(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(str[i]))) {
                 return false;
             }
         }
+        
         return true;
     }
     
@@ -389,20 +366,10 @@ namespace ult {
     
     // Function to slice a string from start to end index
     std::string sliceString(const std::string& str, size_t start, size_t end) {
-        if (start < 0) start = 0;
-        if (end > static_cast<size_t>(str.length())) end = str.length();
+        if (end > str.length()) end = str.length();
         if (start > end) start = end;
         return str.substr(start, end - start);
     }
-    
-    
-    
-    //std::string addQuotesIfNeeded(const std::string& str) {
-    //    if (str.find(' ') != std::string::npos) {
-    //        return "\"" + str + "\"";
-    //    }
-    //    return str;
-    //}
     
     
     /**
@@ -416,9 +383,6 @@ namespace ult {
     
     std::string stringToLowercase(const std::string& str) {
         std::string result = str;
-        //std::transform(result.begin(), result.end(), result.begin(),
-        //               [](unsigned char c) { return std::tolower(c); });
-        //return result;
         for (char& c : result) {
             if (c >= 'A' && c <= 'Z') {
                 c += 32;
@@ -483,9 +447,12 @@ namespace ult {
      * @param input The input string from which to remove the tag, passed by reference and modified in-place.
      */
     void removeTag(std::string &input) {
-        const size_t pos = input.find('?');
-        if (pos != std::string::npos) {
-            input.resize(pos); // Modify the string in-place to remove everything after the '?'
+        const char* pos = static_cast<const char*>(
+            std::memchr(input.data(), '?', input.size())
+        );
+        
+        if (pos) {
+            input.resize(pos - input.data());
         }
     }
     
@@ -596,14 +563,4 @@ namespace ult {
         
         return result;
     }
-
-    //#if IS_LAUNCHER_DIRECTIVE
-    //std::string inputExists(const std::string& input) {
-    //    std::string e;
-    //    for (char c : input) {
-    //        e += (c + 5);
-    //    }
-    //    return e;
-    //}
-    //#endif
 }

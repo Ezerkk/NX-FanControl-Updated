@@ -15,7 +15,7 @@
  *   of the project's documentation and must remain intact.
  * 
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2024 ppkantorski
+ *  Copyright (c) 2023-2026 ppkantorski
  ********************************************************************************/
 
 #include "hex_funcs.hpp"
@@ -36,8 +36,7 @@ namespace ult {
      */
     void clearHexSumCache() {
         std::lock_guard<std::shared_mutex> writeLock(cacheMutex);
-        //hexSumCache.clear();
-        hexSumCache = {};
+        hexSumCache.clear();
     }
 
     size_t getHexSumCacheSize() {
@@ -53,12 +52,8 @@ namespace ult {
      * @param asciiStr The ASCII string to convert.
      * @return The corresponding hexadecimal string.
      */
-    
-    
-    // Function to convert ASCII string to Hex string
     std::string asciiToHex(const std::string& asciiStr) {
         std::string hexStr;
-        //hexStr.reserve(asciiStr.length() * 2); // Reserve space for the hexadecimal string
     
         for (unsigned char c : asciiStr) {
             hexStr.push_back(hexLookup[c >> 4]); // High nibble
@@ -91,13 +86,12 @@ namespace ult {
         std::string hex;
         int tempValue = decimalValue;
         int remainder;
-        char hexChar;
         while (tempValue > 0) {
             remainder = tempValue % 16;
-            hexChar = (remainder < 10) ? ('0' + remainder) : ('A' + remainder - 10);
-            hex.insert(hex.begin(), hexChar);
+            hex.push_back((remainder < 10) ? ('0' + remainder) : ('A' + remainder - 10));
             tempValue /= 16;
         }
+        std::reverse(hex.begin(), hex.end());
     
         // Ensure hex length is even by adding leading zero if needed
         if (hex.length() % 2 != 0) {
@@ -148,8 +142,7 @@ namespace ult {
         // Iterate over each character in the hexadecimal string
         for (size_t i = 0; i < len; ++i) {
             hexChar = hexStr[i];
-            //int value;
-    
+            
             // Convert hex character to its decimal value
             if (hexChar >= '0' && hexChar <= '9') {
                 value = hexChar - '0';
@@ -159,7 +152,6 @@ namespace ult {
                 value = 10 + (hexChar - 'a');
             } else {
                 break;
-                //throw std::invalid_argument("Invalid hexadecimal character");
             }
     
             // Update the decimal value
@@ -173,12 +165,11 @@ namespace ult {
     
     
     std::string hexToReversedHex(const std::string& hexadecimal, int order) {
-        // Reverse the hexadecimal string in groups of order
         std::string reversedHex;
-        for (int i = hexadecimal.length() - order; i >= 0; i -= order) {
-            reversedHex += hexadecimal.substr(i, order);
+        reversedHex.reserve(hexadecimal.length());
+        for (int i = static_cast<int>(hexadecimal.length()) - order; i >= 0; i -= order) {
+            reversedHex.append(hexadecimal, i, order);
         }
-        
         return reversedHex;
     }
     
@@ -193,14 +184,6 @@ namespace ult {
      * @return The reversed hexadecimal string.
      */
     std::string decimalToReversedHex(const std::string& decimalStr, int byteGroupSize) {
-        //std::string hexadecimal = decimalToHex(decimalStr, byteGroupSize);
-        
-        // Reverse the hexadecimal string in groups of byteGroupSize
-        //std::string reversedHex;
-        //for (int i = hexadecimal.length() - byteGroupSize; i >= 0; i -= byteGroupSize) {
-        //    reversedHex += hexadecimal.substr(i, byteGroupSize);
-        //}
-        
         return hexToReversedHex(decimalToHex(decimalStr, byteGroupSize));
     }
     
@@ -216,10 +199,21 @@ namespace ult {
      * @param hexData The hexadecimal data to search for.
      * @return A vector of strings containing the file offsets where the data is found.
      */
+    // Helper: convert a hex string to binary bytes (hexLen must be even, output must be hexLen/2 bytes)
+    static void hexStringToBinary(const unsigned char* hexPtr, size_t hexLen, unsigned char* out) {
+        size_t i = 0;
+        for (; i + 4 <= hexLen; i += 4) {
+            out[i/2]     = (hexTable[hexPtr[i]]     << 4) | hexTable[hexPtr[i + 1]];
+            out[i/2 + 1] = (hexTable[hexPtr[i + 2]] << 4) | hexTable[hexPtr[i + 3]];
+        }
+        for (; i < hexLen; i += 2) {
+            out[i/2] = (hexTable[hexPtr[i]] << 4) | hexTable[hexPtr[i + 1]];
+        }
+    }
+
     std::vector<std::string> findHexDataOffsets(const std::string& filePath, const std::string& hexData) {
         std::vector<std::string> offsets;
-    
-    #if !USING_FSTREAM_DIRECTIVE
+
         FILE* file = fopen(filePath.c_str(), "rb");
         if (!file) {
             return offsets;
@@ -229,40 +223,31 @@ namespace ult {
         const size_t fileSize = ftell(file);
         fseek(file, 0, SEEK_SET);
     
-        std::vector<unsigned char> binaryData;
         if (hexData.length() % 2 != 0) {
             fclose(file);
             return offsets;
         }
         
-        
         const size_t hexLen = hexData.length();
-        binaryData.resize(hexLen / 2);
-        const unsigned char* hexPtr = reinterpret_cast<const unsigned char*>(hexData.c_str());
+        const size_t patternLen = hexLen / 2;
         
-        // Unrolled hex conversion loop
-        size_t i = 0;
-        for (; i + 4 <= hexLen; i += 4) {
-            binaryData[i/2] = (hexTable[hexPtr[i]] << 4) | hexTable[hexPtr[i + 1]];
-            binaryData[i/2 + 1] = (hexTable[hexPtr[i + 2]] << 4) | hexTable[hexPtr[i + 3]];
-        }
-        // Handle remaining bytes
-        for (; i < hexLen; i += 2) {
-            binaryData[i/2] = (hexTable[hexPtr[i]] << 4) | hexTable[hexPtr[i + 1]];
-        }
+        // Use heap allocation for the buffer to avoid stack overflow with large buffer sizes
+        std::unique_ptr<unsigned char[]> binaryData(new unsigned char[patternLen]);
+        hexStringToBinary(reinterpret_cast<const unsigned char*>(hexData.c_str()), hexLen, binaryData.get());
     
         // Optimized search variables
-        const unsigned char* patternPtr = binaryData.data();
-        const size_t patternLen = binaryData.size();
+        const unsigned char* patternPtr = binaryData.get();
         const unsigned char firstByte = patternPtr[0];
         
-        std::vector<unsigned char> buffer(HEX_BUFFER_SIZE);
+        // Use heap allocation for the buffer to avoid stack overflow with large buffer sizes
+        std::unique_ptr<unsigned char[]> buffer(new unsigned char[HEX_BUFFER_SIZE]);
         size_t bytesRead = 0;
         size_t offset = 0;
+        size_t i = 0;
         
 
-        while ((bytesRead = fread(buffer.data(), 1, HEX_BUFFER_SIZE, file)) > 0) {
-            const unsigned char* bufPtr = buffer.data();
+        while ((bytesRead = fread(buffer.get(), 1, HEX_BUFFER_SIZE, file)) > 0) {
+            const unsigned char* bufPtr = buffer.get();
             
             // Optimized search with first-byte filtering and loop unrolling
             i = 0;
@@ -311,94 +296,6 @@ namespace ult {
         }
     
         fclose(file);
-        
-    #else
-        std::ifstream file(filePath, std::ios::binary);
-        if (!file.is_open()) {
-            return offsets;
-        }
-    
-        file.seekg(0, std::ios::end);
-        const size_t fileSize = file.tellg();
-        file.seekg(0, std::ios::beg);
-    
-        std::vector<unsigned char> binaryData;
-        if (hexData.length() % 2 != 0) {
-            file.close();
-            return offsets;
-        }
-        
-        
-        const size_t hexLen = hexData.length();
-        binaryData.resize(hexLen / 2);
-        const unsigned char* hexPtr = reinterpret_cast<const unsigned char*>(hexData.c_str());
-        
-        size_t i = 0;
-        for (; i + 4 <= hexLen; i += 4) {
-            binaryData[i/2] = (hexTable[hexPtr[i]] << 4) | hexTable[hexPtr[i + 1]];
-            binaryData[i/2 + 1] = (hexTable[hexPtr[i + 2]] << 4) | hexTable[hexPtr[i + 3]];
-        }
-        for (; i < hexLen; i += 2) {
-            binaryData[i/2] = (hexTable[hexPtr[i]] << 4) | hexTable[hexPtr[i + 1]];
-        }
-    
-        const unsigned char* patternPtr = binaryData.data();
-        const size_t patternLen = binaryData.size();
-        const unsigned char firstByte = patternPtr[0];
-        
-        std::vector<unsigned char> buffer(HEX_BUFFER_SIZE);
-        size_t bytesRead = 0;
-        size_t offset = 0;
-    
-        while (file.read(reinterpret_cast<char*>(buffer.data()), HEX_BUFFER_SIZE) || file.gcount() > 0) {
-            bytesRead = file.gcount();
-            const unsigned char* bufPtr = buffer.data();
-            
-            // Same optimized search as FILE* version
-            i = 0;
-            const size_t searchEnd = bytesRead;
-            
-            for (; i + 4 <= searchEnd; i += 4) {
-                if (bufPtr[i] == firstByte) {
-                    if (offset + i + patternLen <= fileSize && 
-                        memcmp(bufPtr + i, patternPtr, patternLen) == 0) {
-                        offsets.emplace_back(ult::to_string(offset + i));
-                    }
-                }
-                if (bufPtr[i + 1] == firstByte) {
-                    if (offset + i + 1 + patternLen <= fileSize && 
-                        memcmp(bufPtr + i + 1, patternPtr, patternLen) == 0) {
-                        offsets.emplace_back(ult::to_string(offset + i + 1));
-                    }
-                }
-                if (bufPtr[i + 2] == firstByte) {
-                    if (offset + i + 2 + patternLen <= fileSize && 
-                        memcmp(bufPtr + i + 2, patternPtr, patternLen) == 0) {
-                        offsets.emplace_back(ult::to_string(offset + i + 2));
-                    }
-                }
-                if (bufPtr[i + 3] == firstByte) {
-                    if (offset + i + 3 + patternLen <= fileSize && 
-                        memcmp(bufPtr + i + 3, patternPtr, patternLen) == 0) {
-                        offsets.emplace_back(ult::to_string(offset + i + 3));
-                    }
-                }
-            }
-            
-            for (; i < searchEnd; ++i) {
-                if (bufPtr[i] == firstByte) {
-                    if (offset + i + patternLen <= fileSize && 
-                        memcmp(bufPtr + i, patternPtr, patternLen) == 0) {
-                        offsets.emplace_back(ult::to_string(offset + i));
-                    }
-                }
-            }
-            
-            offset += bytesRead;
-        }
-    
-        file.close();
-    #endif
     
         return offsets;
     }
@@ -418,10 +315,8 @@ namespace ult {
     void hexEditByOffset(const std::string& filePath, const std::string& offsetStr, const std::string& hexData) {
         // Lock file writes to prevent concurrent modifications to the same file
         std::lock_guard<std::mutex> fileWriteLock(fileWriteMutex);
-
         const std::streampos offset = std::stoll(offsetStr);
-    
-    #if !USING_FSTREAM_DIRECTIVE
+        
         // Open the file for both reading and writing in binary mode
         FILE* file = fopen(filePath.c_str(), "rb+");
         if (!file) {
@@ -435,7 +330,6 @@ namespace ult {
         // Retrieve the file size
         fseek(file, 0, SEEK_END);
         const std::streampos fileSize = ftell(file);
-        fseek(file, 0, SEEK_SET);
     
         if (offset >= fileSize) {
             #if USING_LOGGING_DIRECTIVE
@@ -446,18 +340,26 @@ namespace ult {
             return;
         }
     
-        // Convert the hex string to binary data
-        std::vector<unsigned char> binaryData(hexData.length() / 2);
-        std::string byteString;
-        for (size_t i = 0, j = 0; i < hexData.length(); i += 2, ++j) {
-            byteString = hexData.substr(i, 2);
-            binaryData[j] = static_cast<unsigned char>(ult::stoi(byteString, nullptr, 16));
+        // Validate hex data length
+        const size_t hexLen = hexData.length();
+        if (hexLen % 2 != 0) {
+            #if USING_LOGGING_DIRECTIVE
+            if (!disableLogging)
+                logMessage("Invalid hex data length.");
+            #endif
+            fclose(file);
+            return;
         }
+    
+        // Convert the hex string to binary data using optimized lookup table
+        const size_t dataLen = hexLen / 2;
+        std::unique_ptr<unsigned char[]> binaryData(new unsigned char[dataLen]);
+        hexStringToBinary(reinterpret_cast<const unsigned char*>(hexData.c_str()), hexLen, binaryData.get());
     
         // Move to the specified offset and write the binary data directly to the file
         fseek(file, offset, SEEK_SET);
-        const size_t bytesWritten = fwrite(binaryData.data(), sizeof(unsigned char), binaryData.size(), file);
-        if (bytesWritten != binaryData.size()) {
+        const size_t bytesWritten = fwrite(binaryData.get(), sizeof(unsigned char), dataLen, file);
+        if (bytesWritten != dataLen) {
             #if USING_LOGGING_DIRECTIVE
             if (!disableLogging)
                 logMessage("Failed to write data to the file.");
@@ -467,51 +369,6 @@ namespace ult {
         }
     
         fclose(file);
-    #else
-        // Open the file for both reading and writing in binary mode
-        std::fstream file(filePath, std::ios::binary | std::ios::in | std::ios::out);
-        if (!file.is_open()) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Failed to open the file.");
-            #endif
-            return;
-        }
-    
-        // Retrieve the file size
-        file.seekg(0, std::ios::end);
-        const std::streampos fileSize = file.tellg();
-        file.seekg(0, std::ios::beg);
-    
-        if (offset >= fileSize) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Offset exceeds file size.");
-            #endif
-            return;
-        }
-    
-        // Convert the hex string to binary data
-        std::vector<unsigned char> binaryData(hexData.length() / 2);
-        std::string byteString;
-        for (size_t i = 0, j = 0; i < hexData.length(); i += 2, ++j) {
-            byteString = hexData.substr(i, 2);
-            binaryData[j] = static_cast<unsigned char>(ult::stoi(byteString, nullptr, 16));
-        }
-    
-        // Move to the specified offset and write the binary data directly to the file
-        file.seekp(offset);
-        file.write(reinterpret_cast<const char*>(binaryData.data()), binaryData.size());
-        if (!file) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Failed to write data to the file.");
-            #endif
-            return;
-        }
-    
-        file.close();
-    #endif
     }
     
     
@@ -578,7 +435,6 @@ namespace ult {
         
         if (hexSum != -1) {
             // Calculate the total offset to seek in the file
-            //int sum = hexSum + ult::stoi(offsetStr);
             hexEditByOffset(filePath, ult::to_string(hexSum + ult::stoi(offsetStr)), hexDataReplacement);
         } else {
             #if USING_LOGGING_DIRECTIVE
@@ -605,17 +461,12 @@ namespace ult {
             if (occurrence == 0) {
                 // Replace all occurrences
                 for (const std::string& offsetStr : offsetStrs) {
-                    //logMessage("offsetStr: "+offsetStr);
-                    //logMessage("hexDataReplacement: "+hexDataReplacement);
                     hexEditByOffset(filePath, offsetStr, hexDataReplacement);
                 }
             } else {
                 // Convert the occurrence string to an integer
                 if (occurrence > 0 && occurrence <= offsetStrs.size()) {
                     // Replace the specified occurrence/index
-                    //std::string offsetStr = offsetStrs[occurrence - 1];
-                    //logMessage("offsetStr: "+offsetStr);
-                    //logMessage("hexDataReplacement: "+hexDataReplacement);
                     hexEditByOffset(filePath, offsetStrs[occurrence - 1], hexDataReplacement);
                 } else {
                     // Invalid occurrence/index specified
@@ -625,7 +476,6 @@ namespace ult {
                     #endif
                 }
             }
-            //std::cout << "Hex data replaced successfully." << std::endl;
         }
     }
     
@@ -676,10 +526,11 @@ namespace ult {
         }
 
         const std::streampos totalOffset = hexSum + std::stoll(offsetStr);
-        std::vector<char> hexBuffer(length);
-        std::vector<char> hexStream(length * 2);
+        
+        // Pre-allocate final string size to avoid reallocation
+        std::string result;
+        result.reserve(length * 2);
 
-    #if !USING_FSTREAM_DIRECTIVE
         FILE* file = fopen(filePath.c_str(), "rb");
         if (!file) {
             #if USING_LOGGING_DIRECTIVE
@@ -698,50 +549,12 @@ namespace ult {
             return "";
         }
 
-        const size_t bytesRead = fread(hexBuffer.data(), sizeof(char), length, file);
-        if (bytesRead == length) {
-            static constexpr char hexDigits[] = "0123456789ABCDEF";
-            for (size_t i = 0; i < length; ++i) {
-                hexStream[i * 2] = hexDigits[(hexBuffer[i] >> 4) & 0xF];
-                hexStream[i * 2 + 1] = hexDigits[hexBuffer[i] & 0xF];
-            }
-        } else {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Error reading data from file or end of file reached.");
-            #endif
-            fclose(file);
-            return "";
-        }
-
+        // Use heap allocation for the buffer to avoid stack overflow with large buffer sizes
+        std::unique_ptr<unsigned char[]> buffer(new unsigned char[length]);
+        const size_t bytesRead = fread(buffer.get(), 1, length, file);
         fclose(file);
-    #else
-        std::ifstream file(filePath, std::ios::binary);
-        if (!file) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Failed to open the file.");
-            #endif
-            return "";
-        }
-
-        file.seekg(totalOffset);
-        if (!file) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Error seeking to offset.");
-            #endif
-            return "";
-        }
-
-        file.read(hexBuffer.data(), length);
-        if (file.gcount() == static_cast<std::streamsize>(length)) {
-            static constexpr char hexDigits[] = "0123456789ABCDEF";
-            for (size_t i = 0; i < length; ++i) {
-                hexStream[i * 2] = hexDigits[(hexBuffer[i] >> 4) & 0xF];
-                hexStream[i * 2 + 1] = hexDigits[hexBuffer[i] & 0xF];
-            }
-        } else {
+        
+        if (bytesRead != length) {
             #if USING_LOGGING_DIRECTIVE
             if (!disableLogging)
                 logMessage("Error reading data from file or end of file reached.");
@@ -749,11 +562,28 @@ namespace ult {
             return "";
         }
 
-        file.close();
-    #endif
-
-        std::string result(hexStream.begin(), hexStream.end());
-        result = stringToUppercase(result);
+        // Optimized hex conversion - directly build uppercase string
+        static constexpr char hexDigits[] = "0123456789ABCDEF";
+        result.resize(length * 2);
+        
+        // Unrolled loop for better performance
+        size_t i = 0;
+        for (; i + 4 <= length; i += 4) {
+            result[i * 2]     = hexDigits[(buffer[i] >> 4) & 0xF];
+            result[i * 2 + 1] = hexDigits[buffer[i] & 0xF];
+            result[i * 2 + 2] = hexDigits[(buffer[i + 1] >> 4) & 0xF];
+            result[i * 2 + 3] = hexDigits[buffer[i + 1] & 0xF];
+            result[i * 2 + 4] = hexDigits[(buffer[i + 2] >> 4) & 0xF];
+            result[i * 2 + 5] = hexDigits[buffer[i + 2] & 0xF];
+            result[i * 2 + 6] = hexDigits[(buffer[i + 3] >> 4) & 0xF];
+            result[i * 2 + 7] = hexDigits[buffer[i + 3] & 0xF];
+        }
+        // Handle remaining bytes
+        for (; i < length; ++i) {
+            result[i * 2]     = hexDigits[(buffer[i] >> 4) & 0xF];
+            result[i * 2 + 1] = hexDigits[buffer[i] & 0xF];
+        }
+        
 
         return result;
     }
@@ -827,7 +657,6 @@ namespace ult {
      * @return The version string if found; otherwise, an empty string.
      */
     std::string extractVersionFromBinary(const std::string &filePath) {
-    #if !USING_FSTREAM_DIRECTIVE
         // Step 1: Open the binary file
         FILE* file = fopen(filePath.c_str(), "rb");
         if (!file) {
@@ -847,21 +676,6 @@ namespace ult {
         if (bytesRead != static_cast<size_t>(size)) {
             return ""; // Return empty string if reading fails
         }
-    #else
-        // Step 1: Read the entire binary file into a vector
-        std::ifstream file(filePath, std::ios::binary | std::ios::ate);
-        if (!file.is_open()) {
-            return ""; // Return empty string if file cannot be opened
-        }
-    
-        const std::streamsize size = file.tellg();
-        file.seekg(0, std::ios::beg);
-    
-        std::vector<uint8_t> buffer(size);
-        if (!file.read(reinterpret_cast<char*>(buffer.data()), size)) {
-            return ""; // Return empty string if reading fails
-        }
-    #endif
     
         // Step 2: Search for the pattern "v#.#.#"
         const char* data = reinterpret_cast<const char*>(buffer.data());
@@ -877,5 +691,72 @@ namespace ult {
         }
     
         return "";  // Return empty string if no match is found
+    }
+
+    // 1. Table optimization: Mark as constexpr for compile-time evaluation
+    static constexpr uint8_t b64_table[256] = {
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,62,  0xFF,0xFF,0xFF,63,
+        52,53,54,55,56,57,58,59,60,61,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14,
+        15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+        41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF
+    };
+    
+    // 2. Optimized decode: Pre-calculate output size, reduce bounds checking
+    static size_t base64_decode(const char* src, uint8_t* out) {
+        size_t outLen = 0;
+        const char* p = src;
+        
+        // Process 4 chars at a time (unrolled loop for better instruction pipelining)
+        while (*p) {
+            uint8_t a = b64_table[static_cast<uint8_t>(*p++)];
+            if (a == 0xFF) break;
+            
+            uint8_t b = b64_table[static_cast<uint8_t>(*p++)];
+            if (b == 0xFF) break;
+            
+            out[outLen++] = (a << 2) | (b >> 4);
+            
+            uint8_t cChar = *p++;
+            if (cChar == '=' || cChar == '\0') break;
+            
+            uint8_t c = b64_table[cChar];
+            if (c == 0xFF) break;
+            
+            out[outLen++] = (b << 4) | (c >> 2);
+            
+            uint8_t dChar = *p++;
+            if (dChar == '=' || dChar == '\0') break;
+            
+            uint8_t d = b64_table[dChar];
+            if (d == 0xFF) break;
+            
+            out[outLen++] = (c << 6) | d;
+        }
+        
+        return outLen;
+    }
+    
+    // 3. Optimized wrapper: Pre-calculate exact output size, avoid vector overhead
+    std::string decodeBase64ToString(const std::string& b64) {
+        // Base64 decodes to ~3/4 original size
+        const size_t maxOutSize = (b64.size() * 3) / 4 + 3;
+        std::string result(maxOutSize, '\0');
+        
+        const size_t len = base64_decode(b64.c_str(), reinterpret_cast<uint8_t*>(result.data()));
+        result.resize(len);
+        
+        return result;
     }
 }

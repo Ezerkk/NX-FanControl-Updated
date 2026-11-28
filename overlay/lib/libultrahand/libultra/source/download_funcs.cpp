@@ -14,23 +14,217 @@
  *   of the project's documentation and must remain intact.
  * 
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2024 ppkantorski
+ *  Copyright (c) 2023-2026 ppkantorski
  ********************************************************************************/
 
 #include "download_funcs.hpp"
 
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+
+// __nx_time_service_type is a weak symbol defined in libnx's time.c but is
+// intentionally NOT declared in time.h. Provide an extern "C" declaration at
+// file scope (the only place C++ allows linkage-specification declarations) so
+// the compiler can see it before we use it inside syncNtpIfPending().
+extern "C" TimeServiceType __nx_time_service_type;
 
 namespace ult {
 
-size_t DOWNLOAD_READ_BUFFER = 16*1024;//64 * 1024;//4096*10;
+
+// Quick connectivity pre-check before spinning up curl
+static bool hasInternetAccess() {
+    if (R_FAILED(nifmInitialize(NifmServiceType_User)))
+        return false;
+    NifmInternetConnectionType type;
+    u32 strength;
+    NifmInternetConnectionStatus status;
+    u32 current_addr, subnet_mask, gateway, primary_dns, secondary_dns;
+    bool connected = R_SUCCEEDED(nifmGetInternetConnectionStatus(&type, &strength, &status))
+                     && status == NifmInternetConnectionStatus_Connected
+                     && R_SUCCEEDED(nifmGetCurrentIpConfigInfo(&current_addr, &subnet_mask, &gateway, &primary_dns, &secondary_dns))
+                     && current_addr != 0
+                     && primary_dns != 0;
+    nifmExit();
+    return connected;
+}
+
+
+// Core NTP sync logic. ntpUrl is the hostname (no port). Caller must have
+// already set up sockets (socketInitialize) before calling this. Returns true
+// if the clock was successfully updated.
+static bool syncNtpCore(const std::string& ntpUrl) {
+    // Minimal 48-byte NTP packet (LI=0, VN=3, Mode=3 → 0x1B)
+    uint8_t packet[48] = {};
+    packet[0] = 0x1B;
+
+    // DNS on Switch resolves through the BSD socket service, which socketInitialize()
+    // (called by the caller before us) already set up. No nifmInitialize needed here.
+    struct addrinfo hints = {}, *res = nullptr;
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    int gaErr = getaddrinfo(ntpUrl.c_str(), "123", &hints, &res);
+    if (gaErr != 0 || !res) {
+        #if USING_LOGGING_DIRECTIVE
+        if (!disableLogging)
+            logMessage("NTP: getaddrinfo failed (" + std::to_string(gaErr) + ")");
+        #endif
+        return false;
+    }
+
+    int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sock < 0) {
+        #if USING_LOGGING_DIRECTIVE
+        if (!disableLogging)
+            logMessage("NTP: socket() failed");
+        #endif
+        freeaddrinfo(res);
+        return false;
+    }
+
+    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    bool synced = false;
+    ssize_t sent = sendto(sock, packet, sizeof(packet), 0, res->ai_addr, res->ai_addrlen);
+    if (sent > 0) {
+        struct sockaddr_storage addr;
+        socklen_t addrLen = sizeof(addr);
+        // Use >= sizeof(packet): some servers append extension fields, making the
+        // response longer than 48 bytes. recvfrom truncates to the buffer and still
+        // returns sizeof(packet), but == 48 is needlessly fragile.
+        ssize_t received = recvfrom(sock, packet, sizeof(packet), 0,
+                                    (struct sockaddr*)&addr, &addrLen);
+        if (received >= static_cast<ssize_t>(sizeof(packet))) {
+            // Transmit timestamp sits at bytes 40–43 (seconds, big-endian)
+            uint32_t ntpSecs;
+            memcpy(&ntpSecs, packet + 40, 4);
+            time_t ntpTime = static_cast<time_t>(ntohl(ntpSecs)) - 2208988800UL;
+
+            #if USING_LOGGING_DIRECTIVE
+            if (!disableLogging)
+                logMessage("NTP: received ntpTime=" + std::to_string(ntpTime));
+            #endif
+
+            // Sanity check: must be after Nintendo Switch launch (Jan 1 2017)
+            if (ntpTime > 1483228800L) {
+                // Two requirements for a successful timeSetCurrentTime on Switch:
+                //
+                // 1. Service type must be TimeServiceType_System (time:s).
+                //    time:u (the default) does not expose SetCurrentTime at all,
+                //    causing MAKERESULT(116,1) from the time sysmodule.
+                //    __nx_time_service_type is declared extern "C" at file scope
+                //    above (C++ forbids linkage-spec declarations inside functions).
+                //
+                // 2. Clock type must be TimeType_NetworkSystemClock.
+                //    This is what every working Switch NTP homebrew targets
+                //    (QuickNTP, NX-ntpc, switch-time). TimeType_LocalSystemClock
+                //    yields MAKERESULT(116,1) from the time sysmodule even with
+                //    time:s open — it requires different internal permissions.
+                //    NetworkSystemClock is the standard homebrew-accessible target.
+                TimeServiceType savedServiceType = __nx_time_service_type;
+                __nx_time_service_type = TimeServiceType_System;
+                Result initRc = timeInitialize();
+                __nx_time_service_type = savedServiceType; // restore immediately
+
+                if (R_SUCCEEDED(initRc)) {
+                    Result rc = timeSetCurrentTime(TimeType_NetworkSystemClock,
+                                                   static_cast<uint64_t>(ntpTime));
+                    synced = R_SUCCEEDED(rc);
+                    timeExit();
+                    #if USING_LOGGING_DIRECTIVE
+                    if (!disableLogging)
+                        logMessage("NTP: timeSetCurrentTime rc=0x" +
+                                   [](uint32_t v){ char buf[16]; snprintf(buf,sizeof(buf),"%08X",v); return std::string(buf); }(rc) +
+                                   " synced=" + (synced ? "true" : "false"));
+                    #endif
+                } else {
+                    #if USING_LOGGING_DIRECTIVE
+                    if (!disableLogging)
+                        logMessage("NTP: timeInitialize(System) failed rc=0x" +
+                                   [](uint32_t v){ char buf[16]; snprintf(buf,sizeof(buf),"%08X",v); return std::string(buf); }(initRc));
+                    #endif
+                }
+            } else {
+                #if USING_LOGGING_DIRECTIVE
+                if (!disableLogging)
+                    logMessage("NTP: ntpTime out of range: " + std::to_string(ntpTime));
+                #endif
+            }
+        } else {
+            #if USING_LOGGING_DIRECTIVE
+            if (!disableLogging)
+                logMessage("NTP: recvfrom returned " + std::to_string(received));
+            #endif
+        }
+    } else {
+        #if USING_LOGGING_DIRECTIVE
+        if (!disableLogging)
+            logMessage("NTP: sendto failed (" + std::to_string(sent) + ")");
+        #endif
+    }
+
+    close(sock);
+    freeaddrinfo(res);
+    return synced;
+}
+
+// Public on-demand NTP sync. Checks internet access, initializes sockets,
+// calls the core sync, then tears down. Returns true on success.
+bool syncNtp(const std::string& ntpUrl) {
+    if (!hasInternetAccess())
+        return false;
+
+    static constexpr SocketInitConfig socketInitConfig = {
+        .tcp_tx_buf_size     = 0,
+        .tcp_rx_buf_size     = 0,
+        .tcp_tx_buf_max_size = 0,
+        .tcp_rx_buf_max_size = 0,
+        .udp_tx_buf_size     = 512,
+        .udp_rx_buf_size     = 512,
+        .sb_efficiency       = 1,
+        .bsd_service_type    = BsdServiceType_Auto
+    };
+    if (!R_SUCCEEDED(socketInitialize(&socketInitConfig)))
+        return false;
+
+    const bool synced = syncNtpCore(ntpUrl);
+    socketExit();
+    return synced;
+}
+
+// Performs a one-shot NTP sync if NTP_SYNC_PENDING.flag exists.
+// Called after internet connectivity is confirmed (inside downloadFile).
+// The flag is only removed on success, so a failed attempt retries next download.
+static void syncNtpIfPending() {
+    if (!isFile(NTP_SYNC_PENDING_FLAG_FILEPATH))
+        return;
+
+    const bool synced = syncNtpCore("pool.ntp.org");
+    if (synced) {
+        deleteFileOrDirectory(NTP_SYNC_PENDING_FLAG_FILEPATH);
+        #if USING_LOGGING_DIRECTIVE
+        if (!disableLogging)
+            logMessage("NTP: sync successful, pending flag removed");
+        #endif
+    } else {
+        #if USING_LOGGING_DIRECTIVE
+        if (!disableLogging)
+            logMessage("NTP: sync failed, flag retained for retry on next download");
+        #endif
+    }
+}
+
+// Base loader definitions
+size_t DOWNLOAD_READ_BUFFER = 32*1024;//64 * 1024;//4096*10;
 size_t DOWNLOAD_WRITE_BUFFER = 16*1024;//64 * 1024;
 size_t UNZIP_READ_BUFFER = 32*1024;//131072*2;//4096*4;
 size_t UNZIP_WRITE_BUFFER = 16*1024;//131072*2;//4096*4;
 
-
-// Path to the CA certificate
-//const std::string cacertPath = "sdmc:/config/ultrahand/cacert.pem";
-//const std::string cacertURL = "https://curl.se/ca/cacert.pem";
+// User agent string for curl requests
+static constexpr const char* userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36";
 
 // Shared atomic flag to indicate whether to abort the download operation
 std::atomic<bool> abortDownload(false);
@@ -44,38 +238,28 @@ static std::mutex curlInitMutex;
 static std::atomic<bool> curlInitialized(false);
 
 
-
-struct FileDeleter {
-    void operator()(FILE* f) const { if (f) fclose(f); }
+// Definition of CurlDeleter
+struct CurlDeleter {
+    void operator()(CURL* curl) const noexcept {
+        if (curl) {
+            curl_easy_cleanup(curl);
+        }
+    }
 };
 
-// Definition of CurlDeleter
-void CurlDeleter::operator()(CURL* curl) const {
-    if (curl) {
-        curl_easy_cleanup(curl);
+struct FileDeleter {
+    void operator()(FILE* f) const { 
+        if (f) {
+            fclose(f); 
+        }
     }
-}
+};
 
-// Callback function to write received data to a file.
-#if !USING_FSTREAM_DIRECTIVE
 // Using stdio.h functions (FILE*, fwrite)
 size_t writeCallback(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     if (!ptr || !stream) return 0;
-    //size_t totalBytes = size * nmemb;
-    //size_t writtenBytes = fwrite(ptr, 1, totalBytes, stream);
-    //return writtenBytes;
     return fwrite(ptr, 1, size * nmemb, stream);
 }
-#else
-// Using std::ofstream for writing
-size_t writeCallback(void* ptr, size_t size, size_t nmemb, std::ostream* stream) {
-    if (!ptr || !stream) return 0;
-    auto& file = *static_cast<std::ofstream*>(stream);
-    //size_t totalBytes = size * nmemb;
-    file.write(static_cast<const char*>(ptr), size * nmemb);
-    return totalBytes;
-}
-#endif
 
 // Your C function
 int progressCallback(void *ptr, curl_off_t totalToDownload, curl_off_t nowDownloaded, curl_off_t totalToUpload, curl_off_t nowUploaded) {
@@ -84,7 +268,6 @@ int progressCallback(void *ptr, curl_off_t totalToDownload, curl_off_t nowDownlo
     auto percentage = static_cast<std::atomic<int>*>(ptr);
 
     if (totalToDownload > 0) {
-        //int newProgress = static_cast<int>((static_cast<double>(nowDownloaded) / static_cast<double>(totalToDownload)) * 100.0);
         percentage->store(static_cast<int>((static_cast<double>(nowDownloaded) / static_cast<double>(totalToDownload)) * 100.0), std::memory_order_release);
     }
 
@@ -96,31 +279,6 @@ int progressCallback(void *ptr, curl_off_t totalToDownload, curl_off_t nowDownlo
     return 0;  // Continue the download
 }
 
-// Global initialization function
-void initializeCurl() {
-    std::lock_guard<std::mutex> lock(curlInitMutex);
-    if (!curlInitialized.load(std::memory_order_acquire)) {
-        const CURLcode res = curl_global_init(CURL_GLOBAL_DEFAULT);
-        if (res != CURLE_OK) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("curl_global_init() failed: " + std::string(curl_easy_strerror(res)));
-            #endif
-            // Handle error appropriately, possibly exit the program
-        } else {
-            curlInitialized.store(true, std::memory_order_release);
-        }
-    }
-}
-
-// Global cleanup function
-void cleanupCurl() {
-    std::lock_guard<std::mutex> lock(curlInitMutex);
-    if (curlInitialized.load(std::memory_order_acquire)) {
-        curl_global_cleanup();
-        curlInitialized.store(false, std::memory_order_release);
-    }
-}
 
 /**
  * @brief Downloads a file from a URL to a specified destination.
@@ -129,7 +287,7 @@ void cleanupCurl() {
  * @param toDestination The destination path where the file should be saved.
  * @return True if the download was successful, false otherwise.
  */
-bool downloadFile(const std::string& url, const std::string& toDestination, bool noPercentagePolling) {
+bool downloadFile(const std::string& url, const std::string& toDestination, bool noSocketInit, bool noPercentagePolling) {
     abortDownload.store(false, std::memory_order_release);
 
     if (url.find_first_of("{}") != std::string::npos) {
@@ -139,6 +297,45 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
         #endif
         return false;
     }
+
+    // Fast pre-flight: ~1.5s max vs curl's unpredictable DNS hang
+    if (!hasInternetAccess()) {
+        return false;
+    }
+
+    static constexpr SocketInitConfig socketInitConfig = {
+        // TCP buffers
+        .tcp_tx_buf_size     = 16 * 1024,          // 16 KB default
+        .tcp_rx_buf_size     = 16 * 1024*2,        // 16 KB default
+        .tcp_tx_buf_max_size = 64 * 1024,          // 64 KB default max
+        .tcp_rx_buf_max_size = 64 * 1024*2,        // 64 KB default max
+        
+        // UDP buffers
+        .udp_tx_buf_size     = 512,                // 512 B default
+        .udp_rx_buf_size     = 512,                // 512 B default
+    
+        // Socket buffer efficiency
+        .sb_efficiency       = 1,                  // 0 = default, balanced memory vs CPU
+                                                   // 1 = prioritize memory efficiency (smaller internal allocations)
+        .bsd_service_type    = BsdServiceType_Auto // Auto-select service
+    };
+    
+    if (!noSocketInit) {
+        if (!R_SUCCEEDED(socketInitialize(&socketInitConfig))) {
+            #if USING_LOGGING_DIRECTIVE
+            if (!disableLogging)
+                logMessage("Failed to initialize socket.");
+            #endif
+            return false;
+        }
+    }
+
+    // One-shot NTP sync: if NTP_SYNC_PENDING.flag exists, sync the clock now
+    // before curl touches TLS — skewed time is a common silent download killer.
+    // Must run AFTER hasInternetAccess() so that connectivity is confirmed and
+    // NIFM has been initialized at least once (required for DNS on Switch).
+    if (ult::useAutoNTPSync)
+        syncNtpIfPending();
 
     std::string destination = toDestination;
     if (destination.back() == '/') {
@@ -159,17 +356,6 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
 
     const std::string tempFilePath = getParentDirFromPath(destination) + "." + getFileName(destination) + ".tmp";
 
-#if USING_FSTREAM_DIRECTIVE
-    // Use ofstream if !USING_FSTREAM_DIRECTIVE is not defined
-    std::ofstream file(tempFilePath, std::ios::binary);
-    if (!file.is_open()) {
-        #if USING_LOGGING_DIRECTIVE
-        if (!disableLogging)
-            logMessage("Error opening file: " + tempFilePath);
-        #endif
-        return false;
-    }
-#else
     // Alternative method of opening file (depending on your platform, like using POSIX open())
     std::unique_ptr<FILE, FileDeleter> file(fopen(tempFilePath.c_str(), "wb"));
     if (!file) {
@@ -187,10 +373,6 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
         // _IOFBF = full buffering, _IOLBF = line buffering, _IONBF = no buffering
         setvbuf(file.get(), writeBuffer.get(), _IOFBF, DOWNLOAD_WRITE_BUFFER);
     }
-#endif
-
-    // Ensure curl is initialized
-    initializeCurl();
 
     std::unique_ptr<CURL, CurlDeleter> curl(curl_easy_init());
     if (!curl) {
@@ -198,11 +380,9 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
         if (!disableLogging)
             logMessage("Error initializing curl.");
         #endif
-#if USING_FSTREAM_DIRECTIVE
-        file.close();
-#else
+
         file.reset();
-#endif
+        writeBuffer.reset();
         return false;
     }
 
@@ -213,11 +393,7 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
 
     curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeCallback);
-#if USING_FSTREAM_DIRECTIVE
-    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &file);
-#else
     curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, file.get());
-#endif
 
     // Conditionally set up progress callback based on noPercentagePolling
     if (noPercentagePolling) {
@@ -231,28 +407,60 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
     }
 
     curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, userAgent);
-    curl_easy_setopt(curl.get(), CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS); // Enable HTTP/2
+    curl_easy_setopt(curl.get(), CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1); // Force HTTP/1.1 (HTTP/2 unreliable on Switch)
+    curl_easy_setopt(curl.get(), CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(curl.get(), CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2); // Force TLS 1.2
 
     curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_BUFFERSIZE, DOWNLOAD_READ_BUFFER); // Increase buffer size
 
     // Add timeout options
-    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 10L);   // 10 seconds to connect
+    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 4L);   // 10 seconds to connect
     curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1L);   // 1 byte/s (virtually any progress)
     curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 60L);  // 1 minutes of no progress
 
+    curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, 0L);
+
+    //curl_easy_setopt(curl.get(), CURLOPT_DNS_USE_GLOBAL_CACHE, 0L);
+    //curl_easy_setopt(curl.get(), CURLOPT_FORBID_REUSE, 1L);
+    //curl_easy_setopt(curl.get(), CURLOPT_CLOSESOCKETDATA, NULL); // ensure no dangling sockets
+    //curl_easy_setopt(curl.get(), CURLOPT_TCP_NODELAY, 1L);
+
     CURLcode result = curl_easy_perform(curl.get());
 
-#if USING_FSTREAM_DIRECTIVE
-    file.close();
-#else
+    // Check HTTP response code BEFORE closing file/curl
+    long http_code = 0;
+    curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &http_code);
+
     file.reset();
-#endif
+    writeBuffer.reset();
+    curl.reset();
+
+    if (!noSocketInit) {
+        socketExit();
+    }
+    
+    // Check for HTTP errors (404, 500, etc.)
+    if (result == CURLE_OK && (http_code < 200 || http_code >= 300)) {
+        #if USING_LOGGING_DIRECTIVE
+        if (!disableLogging)
+            logMessage("HTTP error " + std::to_string(http_code) + " downloading: " + url);
+        #endif
+        deleteFileOrDirectory(tempFilePath);
+        if (!noPercentagePolling) {
+            downloadPercentage.store(-1, std::memory_order_release);
+        }
+        return false;
+    }
+
 
     if (result != CURLE_OK) {
         #if USING_LOGGING_DIRECTIVE
-        if (result == CURLE_OPERATION_TIMEDOUT) {
+        if (result == CURLE_ABORTED_BY_CALLBACK) {
+            if (!disableLogging)
+                logMessage("Download aborted by user: " + url);
+        } else if (result == CURLE_OPERATION_TIMEDOUT) {
             if (!disableLogging)
                 logMessage("Download timed out: " + url);
         } else if (result == CURLE_COULDNT_CONNECT) {
@@ -264,30 +472,12 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
         }
         #endif
         deleteFileOrDirectory(tempFilePath);
-        // Only update percentage if we're tracking it
         if (!noPercentagePolling) {
             downloadPercentage.store(-1, std::memory_order_release);
         }
         return false;
     }
 
-#if USING_FSTREAM_DIRECTIVE
-    std::ifstream checkFile(tempFilePath);
-    if (!checkFile || checkFile.peek() == std::ifstream::traits_type::eof()) {
-        #if USING_LOGGING_DIRECTIVE
-        if (!disableLogging)
-            logMessage("Error downloading file: Empty file");
-        #endif
-        deleteFileOrDirectory(tempFilePath);
-        // Only update percentage if we're tracking it
-        if (!noPercentagePolling) {
-            downloadPercentage.store(-1, std::memory_order_release);
-        }
-        checkFile.close();
-        return false;
-    }
-    checkFile.close();
-#else
     // Alternative method for checking if the file is empty (POSIX example)
     struct stat fileStat;
     if (stat(tempFilePath.c_str(), &fileStat) != 0 || fileStat.st_size == 0) {
@@ -302,7 +492,6 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
         }
         return false;
     }
-#endif
 
     // Only update percentage if we're tracking it
     if (!noPercentagePolling) {
@@ -320,6 +509,7 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
     }
 
     moveFile(tempFilePath, destination);
+
     return true;
 }
 
@@ -342,7 +532,6 @@ static voidpf ZCALLBACK fopen64_file_func_custom(voidpf opaque, const void* file
         file = fopen((const char*)filename, mode_fopen);
         if (file && ((mode & ZLIB_FILEFUNC_MODE_READWRITEFILTER) == ZLIB_FILEFUNC_MODE_READ)) {
             // Set 64KB buffer for reading the ZIP file - reduces syscalls
-            //static const size_t zipReadBufferSize = UNZIP_READ_BUFFER;
             setvbuf(file, nullptr, _IOFBF, UNZIP_READ_BUFFER);
         }
     }
@@ -373,8 +562,6 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
     unzipPercentage.store(0, std::memory_order_release);
 
     // Time-based abort checking - pre-calculated constants
-    //u64 lastAbortCheck = armTicksToNs(armGetSystemTick());
-    //u64 currentNanos; // Reused for all tick operations
     bool success = true;
 
     // RAII wrapper for unzFile
@@ -402,7 +589,6 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
 
     // RAII wrapper for output file
     struct OutputFileManager {
-        #if !USING_FSTREAM_DIRECTIVE
         FILE* file = nullptr;
         std::unique_ptr<char[]> buffer;
         size_t bufferSize;
@@ -434,38 +620,6 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
         }
         
         ~OutputFileManager() { close(); }
-        #else
-        std::ofstream file;
-        
-        OutputFileManager(size_t bufSize) {
-            // Constructor for consistency with FILE* version
-        }
-        
-        bool open(const std::string& path) {
-            close();
-            file.open(path, std::ios::binary);
-            if (file.is_open()) {
-                file.rdbuf()->pubsetbuf(nullptr, UNZIP_WRITE_BUFFER);
-            }
-            return file.is_open();
-        }
-        
-        void close() {
-            if (file.is_open()) {
-                file.close();
-            }
-        }
-        
-        bool is_open() const { return file.is_open(); }
-        
-        size_t write(const void* data, size_t size) {
-            if (file.is_open()) {
-                file.write(static_cast<const char*>(data), size);
-                return file.good() ? size : 0;
-            }
-            return 0;
-        }
-        #endif
     };
 
     UnzFileManager zipFile(zipFilePath);
@@ -504,19 +658,6 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
     // First pass: calculate total uncompressed size
     int result = unzGoToFirstFile(zipFile);
     while (result == UNZ_OK) {
-        // Time-based abort check at start of each file (only if 2+ seconds have passed)
-        //currentNanos = armTicksToNs(armGetSystemTick());
-        //if ((currentNanos - lastAbortCheck) >= 2000000000ULL) {
-        //    if (abortUnzip.load(std::memory_order_relaxed)) {
-        //        unzipPercentage.store(-1, std::memory_order_release);
-        //        #if USING_LOGGING_DIRECTIVE
-        //        logMessage("Extraction aborted during size calculation");
-        //        #endif
-        //        abortUnzip.store(false, std::memory_order_release);
-        //        return false;
-        //    }
-        //    lastAbortCheck = currentNanos;
-        //}
         if (abortUnzip.load(std::memory_order_relaxed)) {
             unzipPercentage.store(-1, std::memory_order_release);
             #if USING_LOGGING_DIRECTIVE
@@ -552,13 +693,16 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
 
     // Pre-allocate ALL reusable strings and variables outside the main loop
     std::string fileName, extractedFilePath, directoryPath;
-    //fileName.reserve(512);
-    //extractedFilePath.reserve(1024);
-    //directoryPath.reserve(1024);
-    
+    // Reserve capacity upfront — prevents any heap reallocation during the hot extraction loop.
+    // 512 covers virtually all ZIP entry paths; the strings grow once and never again.
+    fileName.reserve(512);
+    directoryPath.reserve(512);
+
     // Single large buffer for extraction - reused for all files
     const size_t bufferSize = UNZIP_WRITE_BUFFER;
-    std::unique_ptr<char[]> buffer = std::make_unique<char[]>(bufferSize);
+    
+    std::unique_ptr<char[]> writeBuffer = std::make_unique<char[]>(bufferSize);
+
     char filenameBuffer[512]; // Stack allocated for filename reading
     
     // Progress tracking variables - OPTIMIZED for smooth byte-based tracking
@@ -581,32 +725,30 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
     size_t invalid_pos;
     size_t start_pos;
     
+    // Last created directory cache — avoids redundant createDirectory syscalls
+    // when consecutive ZIP entries share the same parent (the common case).
+    // Plain string comparison; no extra heap structure needed.
+    std::string lastDir;
+    
     // Ensure destination directory exists
     createDirectory(toDestination);
     
     // Ensure destination ends with '/' - pre-allocate final string
     std::string destination;
-    //destination.reserve(toDestination.size() + 1);
 
     destination = toDestination;
     if (!destination.empty() && destination.back() != '/') {
         destination += '/';
     }
+    // Reserve with destination prefix already known — both strings will never reallocate.
+    extractedFilePath.reserve(destination.size() + 512);
+    lastDir.reserve(destination.size() + 512);
     
     int newProgress;;
 
     // Extract files
     result = unzGoToFirstFile(zipFile);
     while (result == UNZ_OK && success) {
-        // Time-based abort check at start of each file (only if 2+ seconds have passed)
-        //currentNanos = armTicksToNs(armGetSystemTick());
-        //if ((currentNanos - lastAbortCheck) >= 2000000000ULL) {
-        //    if (abortUnzip.load(std::memory_order_relaxed)) {
-        //        success = false;
-        //        break; // RAII will handle cleanup
-        //    }
-        //    lastAbortCheck = currentNanos;
-        //}
 
         if (abortUnzip.load(std::memory_order_relaxed)) {
             success = false;
@@ -636,7 +778,6 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
         
         // Build extraction path - reuse allocated strings
         fileName.assign(filename, nameLen);
-        //extractedFilePath.clear();
         extractedFilePath = destination;
         extractedFilePath += fileName;
         
@@ -670,11 +811,14 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
             continue;
         }
 
-        // Create directory if needed
+        // Create directory if needed — skip if same parent as last file (common case)
         lastSlashPos = extractedFilePath.find_last_of('/');
         if (lastSlashPos != std::string::npos) {
             directoryPath.assign(extractedFilePath, 0, lastSlashPos + 1);
-            createDirectory(directoryPath);
+            if (directoryPath != lastDir) {
+                createDirectory(directoryPath);
+                lastDir = directoryPath;
+            }
         }
 
         // Open output file
@@ -693,14 +837,14 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
         fileBytesProcessed = 0;
         
         
-        while ((bytesRead = unzReadCurrentFile(zipFile, buffer.get(), bufferSize)) > 0) {
+        while ((bytesRead = unzReadCurrentFile(zipFile, writeBuffer.get(), bufferSize)) > 0) {
             if (abortUnzip.load(std::memory_order_relaxed)) {
                 extractSuccess = false;
                 break; // RAII will handle cleanup
             }
             
             // Write data to file
-            if (outputFile.write(buffer.get(), bytesRead) != static_cast<size_t>(bytesRead)) {
+            if (outputFile.write(writeBuffer.get(), bytesRead) != static_cast<size_t>(bytesRead)) {
                 extractSuccess = false;
                 break;
             }
@@ -779,6 +923,8 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
         // Move to next file
         result = unzGoToNextFile(zipFile);
     }
+
+    writeBuffer.reset();
 
     // Check final abort state
     if (abortUnzip.load(std::memory_order_relaxed)) {

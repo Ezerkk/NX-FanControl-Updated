@@ -12,16 +12,12 @@
  *   of the project's documentation and must remain intact.
  *
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2024 ppkantorski
+ *  Copyright (c) 2023-2026 ppkantorski
  ********************************************************************************/
+
 #pragma once
-#ifndef JSON_FUNCS_HPP
-#define JSON_FUNCS_HPP
-#if !USING_FSTREAM_DIRECTIVE // For not using fstream (needs implementing)
+
 #include <stdio.h>
-#else
-#include <fstream>
-#endif
 #include <string>
 #include <cJSON.h>
 #include "string_funcs.hpp"
@@ -104,4 +100,3 @@ namespace ult {
 
     void pushNotificationJson(const std::string& appID, const std::string& text, size_t fontSize=28);
 }
-#endif

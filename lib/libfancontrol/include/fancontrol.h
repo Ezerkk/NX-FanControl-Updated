@@ -14,12 +14,12 @@ extern "C" {
 
 #include <switch.h>
 
-#define LOG_DIR "./config/NX-FanControl/"
-#define LOG_FILE "./config/NX-FanControl/log.txt"
-#define CONFIG_DIR "./config/NX-FanControl/"
-#define CONFIG_FILE "./config/NX-FanControl/config.dat"
-#define TABLE_SIZE sizeof(TemperaturePoint) * 10
-
+#define LOG_DIR          "sdmc:/config/NX-FanControl/"
+#define LOG_FILE         "sdmc:/config/NX-FanControl/log.txt"
+#define CONFIG_DIR       "sdmc:/config/NX-FanControl/"
+#define CONFIG_FILE      "sdmc:/config/NX-FanControl/config.dat"
+#define FAN_CURVE_POINTS 10
+#define TABLE_SIZE       (sizeof(TemperaturePoint) * FAN_CURVE_POINTS)
 
 typedef struct
 {
@@ -32,10 +32,10 @@ void ReadConfigFile(TemperaturePoint **table_out);
 
 void InitFanController(TemperaturePoint *table);
 void FanControllerThreadFunction(void*);
-void StartFanControllerThread();
-void CloseFanControllerThread();
-void WaitFanController();
-void WriteLog(char *buffer);
+void StartFanControllerThread(void);
+void CloseFanControllerThread(void);
+void WaitFanController(void);
+void WriteLog(const char *buffer);
 
 #ifdef __cplusplus
 }

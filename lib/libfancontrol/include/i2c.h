@@ -3,7 +3,7 @@
 
 #include <switch.h>
 
-Result I2cReadRegHandler16(u8 reg, I2cDevice dev, u16 *out)
+static inline Result I2cReadRegHandler16(u8 reg, I2cDevice dev, u16 *out)
 {
 	struct readReg {
         u8 send;
@@ -16,10 +16,10 @@ Result I2cReadRegHandler16(u8 reg, I2cDevice dev, u16 *out)
 	I2cSession _session;
 
 	Result res = i2cOpenSession(&_session, dev);
-	if (res)
+	if (R_FAILED(res))
 		return res;
 
-	u16 val;
+	u16 val = 0;
 
     struct readReg readRegister = {
         .send = 0 | (I2cTransactionOption_Start << 6),
@@ -30,7 +30,7 @@ Result I2cReadRegHandler16(u8 reg, I2cDevice dev, u16 *out)
     };
 
 	res = i2csessionExecuteCommandList(&_session, &val, sizeof(val), &readRegister, sizeof(readRegister));
-	if (res)
+	if (R_FAILED(res))
 	{
 		i2csessionClose(&_session);
 		return res;
@@ -41,7 +41,7 @@ Result I2cReadRegHandler16(u8 reg, I2cDevice dev, u16 *out)
 	return 0;
 }
 
-Result I2cReadRegHandler8(u8 reg, I2cDevice dev, u8 *out)
+static inline Result I2cReadRegHandler8(u8 reg, I2cDevice dev, u8 *out)
 {
 	struct readReg {
         u8 send;
@@ -54,10 +54,10 @@ Result I2cReadRegHandler8(u8 reg, I2cDevice dev, u8 *out)
 	I2cSession _session;
 
 	Result res = i2cOpenSession(&_session, dev);
-	if (res)
+	if (R_FAILED(res))
 		return res;
 
-	u8 val;
+	u8 val = 0;
 
     struct readReg readRegister = {
         .send = 0 | (I2cTransactionOption_Start << 6),
@@ -68,7 +68,7 @@ Result I2cReadRegHandler8(u8 reg, I2cDevice dev, u8 *out)
     };
 
 	res = i2csessionExecuteCommandList(&_session, &val, sizeof(val), &readRegister, sizeof(readRegister));
-	if (res)
+	if (R_FAILED(res))
 	{
 		i2csessionClose(&_session);
 		return res;

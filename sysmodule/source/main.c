@@ -1,7 +1,8 @@
 #include "fancontrol.h"
 
-// Size of the inner heap (adjust as necessary).
-#define INNER_HEAP_SIZE 0x80000
+// Minimal inner heap (64 KB) for HOS 20.0.0+ reduced System memory pool.
+// Thread stacks are statically allocated in libfancontrol.
+#define INNER_HEAP_SIZE 0x10000
 
 #ifdef __cplusplus
 extern "C" {
@@ -12,6 +13,8 @@ u32 __nx_applet_type = AppletType_None;
 
 // Sysmodules will normally only want to use one FS session.
 u32 __nx_fs_num_sessions = 1;
+
+static bool g_pscmInitialized = false;
 
 // Newlib heap configuration function (makes malloc/free work).
 void __libnx_initheap(void)
@@ -45,9 +48,9 @@ void __appInit(void)
 
     rc = fsInitialize();
     if (R_FAILED(rc))
-        diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_FS));       
+        diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_FS));
 
-    rc = fsdevMountSdmc();;
+    rc = fsdevMountSdmc();
     if (R_FAILED(rc))
         diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_FS));
 
@@ -59,6 +62,10 @@ void __appInit(void)
     if (R_FAILED(rc))
         diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen));
 
+    // Best-effort PSC sleep/wake detection
+    if (R_SUCCEEDED(pscmInitialize()))
+        g_pscmInitialized = true;
+
     smExit();
 }
 
@@ -66,10 +73,14 @@ void __appInit(void)
 void __appExit(void)
 {
     CloseFanControllerThread();
+    if (g_pscmInitialized) {
+        pscmExit();
+        g_pscmInitialized = false;
+    }
     fanExit();
     i2cExit();
-    fsExit();
     fsdevUnmountAll();
+    fsExit();
 }
 
 #ifdef __cplusplus
@@ -79,8 +90,11 @@ void __appExit(void)
 // Main program entrypoint
 int main(int argc, char* argv[])
 {
-    TemperaturePoint *table;
-    
+    (void)argc;
+    (void)argv;
+
+    TemperaturePoint *table = NULL;
+
     ReadConfigFile(&table);
     InitFanController(table);
     StartFanControllerThread();

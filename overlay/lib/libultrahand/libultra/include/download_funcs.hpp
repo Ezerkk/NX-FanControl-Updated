@@ -13,16 +13,16 @@
  *   of the project's documentation and must remain intact.
  * 
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2024 ppkantorski
+ *  Copyright (c) 2023-2026 ppkantorski
  ********************************************************************************/
+
 #pragma once
-#ifndef DOWNLOAD_FUNCS_HPP
-#define DOWNLOAD_FUNCS_HPP
 
 #include <stdio.h>
 #include <sys/stat.h>
 #include <switch.h>
 
+#include <sys/select.h>
 #define CURL_DISABLE_DEFLATE
 #include <curl/curl.h>
 #include <zlib.h>
@@ -40,18 +40,14 @@
 #include "get_funcs.hpp"
 #include "path_funcs.hpp"
 #include "debug_funcs.hpp"
+#include "tsl_utils.hpp"
 
 namespace ult {
     // Constants for buffer sizes
-
     extern size_t DOWNLOAD_READ_BUFFER;
     extern size_t DOWNLOAD_WRITE_BUFFER;
     extern size_t UNZIP_READ_BUFFER;
     extern size_t UNZIP_WRITE_BUFFER;
-    
-    // Path to the CA certificate
-    //extern const std::string cacertPath;
-    //extern const std::string cacertURL;
     
     // Thread-safe atomic flags for operation control
     extern std::atomic<bool> abortDownload;
@@ -59,31 +55,8 @@ namespace ult {
     extern std::atomic<int> downloadPercentage;
     extern std::atomic<int> unzipPercentage;
     
-    // User agent string for curl requests
-    inline constexpr const char* userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36";
-    
-    // Custom deleters for CURL handles
-    struct CurlDeleter {
-        void operator()(CURL* curl) const;
-    };
-    
-    // Thread-safe callback functions
-    #if !USING_FSTREAM_DIRECTIVE
-    size_t writeCallback(void* ptr, size_t size, size_t nmemb, FILE* stream);
-    #else
-    size_t writeCallback(void* ptr, size_t size, size_t nmemb, std::ostream* stream);
-    #endif
-    
-    int progressCallback(void* ptr, curl_off_t totalToDownload, curl_off_t nowDownloaded, curl_off_t totalToUpload, curl_off_t nowUploaded);
-    
-    
-    // Thread-safe initialization and cleanup functions
-    void initializeCurl();
-    void cleanupCurl();
-    
     // Main API functions - thread-safe and optimized
-    bool downloadFile(const std::string& url, const std::string& toDestination, bool noPercentagePolling=false);
+    bool downloadFile(const std::string& url, const std::string& toDestination, bool noSocketInit=false, bool noPercentagePolling=false);
     bool unzipFile(const std::string& zipFilePath, const std::string& extractTo);
+    bool syncNtp(const std::string& ntpUrl);
 }
-
-#endif // DOWNLOAD_FUNCS_HPP

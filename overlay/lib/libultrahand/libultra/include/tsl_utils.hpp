@@ -18,27 +18,19 @@
  *   altered or removed.
  *
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2024 ppkantorski
+ *  Copyright (c) 2023-2026 ppkantorski
  ********************************************************************************/
 
 
 #pragma once
-#ifndef TSL_UTILS_HPP
-#define TSL_UTILS_HPP
 
-#if !USING_FSTREAM_DIRECTIVE // For not using fstream (needs implementing)
 #include <stdio.h>
-#else
-#include <fstream>
-#endif
-
 #include <ultra.hpp>
 #include <switch.h>
 #include <arm_neon.h>
 
 #include <stdlib.h>
 #include <strings.h>
-//#include <math.h>
 
 #include <algorithm>
 #include <cstring>
@@ -48,45 +40,12 @@
 #include <type_traits>
 #include <mutex>
 #include <memory>
-//#include <chrono>
+
 #include <list>
 #include <stack>
 #include <map>
 #include <barrier>
 
-#ifndef APPROXIMATE_cos
-// Approximation for cos(x) using Taylor series around 0
-#define APPROXIMATE_cos(x)       (1 - (x) * (x) / 2 + (x) * (x) * (x) * (x) / 24)  // valid for small x
-#endif
-
-
-#ifndef APPROXIMATE_ifloor
-#define APPROXIMATE_ifloor(x)   ((int)((x) >= 0 ? (x) : (x) - 1))  // truncate toward negative infinity
-#define APPROXIMATE_iceil(x)    ((int)((x) == (int)(x) ? (x) : ((x) > 0 ? (int)(x) + 1 : (int)(x))))  // truncate toward positive infinity
-#endif
-
-#ifndef APPROXIMATE_sqrt
-// Fast approximation for sqrt using Newton's method
-#define APPROXIMATE_sqrt(x)     ((x) <= 0 ? 0 : (x) / 2.0 * (3.0 - ((x) * (x) * 0.5)))  // Approximation for x close to 1
-#define APPROXIMATE_pow(x, y)   ((y) == 0 ? 1 : ((y) == 1 ? (x) : APPROXIMATE_sqrt(x))) // limited to approximate sqrt if y=0.5
-#endif
-
-#ifndef APPROXIMATE_fmod
-#define APPROXIMATE_fmod(x, y)    ((x) - ((int)((x) / (y)) * (y)))  // equivalent to x - floor(x/y) * y
-#endif
-
-#ifndef APPROXIMATE_cos
-// Approximation for cos(x) using Taylor series around 0
-#define APPROXIMATE_cos(x)       (1 - (x) * (x) / 2 + (x) * (x) * (x) * (x) / 24)  // valid for small x
-#endif
-
-#ifndef APPROXIMATE_acos
-#define APPROXIMATE_acos(x)      (1.5708 - (x) - (x)*(x)*(x) / 6)  // limited approximation for acos in range [-1, 1]
-#endif
-
-#ifndef APPROXIMATE_fabs
-#define APPROXIMATE_fabs(x)      ((x) < 0 ? -(x) : (x))
-#endif
 
 struct OverlayCombo {
     std::string path;   // full overlay path
@@ -99,10 +58,22 @@ struct SwapDepth {
 };
 
 namespace ult {
+
+    static inline u64 nowNs() {
+        return armTicksToNs(armGetSystemTick());
+    }
+
+    void formatTimestamp(time_t t, char* buf, size_t bufSize);
+
+    // math funcs
+    double cos(double x);
+    
     extern bool correctFrameSize; // for detecting the correct Overlay display size
 
     extern u16 DefaultFramebufferWidth;            ///< Width of the framebuffer
     extern u16 DefaultFramebufferHeight;           ///< Height of the framebuffer
+
+    extern bool windowedLayerPixelPerfect;
 
     extern std::unordered_map<std::string, std::string> translationCache;
 
@@ -110,10 +81,7 @@ namespace ult {
     extern std::atomic<bool> launchingOverlay;
     extern std::atomic<bool> settingsInitialized;
     extern std::atomic<bool> currentForeground;
-    //extern std::mutex simulatedNextPageMutex;
 
-    //void loadOverlayKeyCombos();
-    //std::string getOverlayForKeyCombo(u64 keys);
 
     bool readFileContent(const std::string& filePath, std::string& content);
     void parseJsonContent(const std::string& content, std::unordered_map<std::string, std::string>& result);
@@ -121,14 +89,42 @@ namespace ult {
 
     bool loadTranslationsFromJSON(const std::string& filePath);
 
+    // Function to clear the translation cache
+    void clearTranslationCache();
+
     extern u16 activeHeaderHeight;
 
     bool consoleIsDocked();
     
+    std::string getBuildIdAsString();
+
     std::string getTitleIdAsString();
     
     extern std::string lastTitleID;
     extern std::atomic<bool> resetForegroundCheck;
+
+    /**
+     * Foreground re-assert burst anchor (system tick; 0 = inactive).
+     *
+     * Armed whenever the overlay intentionally acquires foreground
+     * (hlp::requestForeground(true) with updateGlobalFlag) and on HOME
+     * button presses while the overlay is open and holding foreground.
+     *
+     * Rationale: when a suspended title is resumed from the HOME menu
+     * (HOME pressed again, or the game re-selected), am re-arms the
+     * application's input focus as part of the resume transition. If the
+     * overlay was shown via combo right around that transition, its
+     * hidsysEnableAppletToGetInput(false, app) claim is clobbered a
+     * moment later and input flows into BOTH the game and the overlay.
+     * The title-ID poll (resetForegroundCheck) never fires here because
+     * resuming the same game does not change the title ID.
+     *
+     * While armed, the background poller re-asserts the foreground claim
+     * every FOREGROUND_REASSERT_INTERVAL_NS for
+     * FOREGROUND_REASSERT_WINDOW_NS, so the overlay reclaims exclusive
+     * input at most one interval after the system re-arms the game.
+     */
+    extern std::atomic<u64> foregroundReassertStartTick;
 
 
     //extern bool isLauncher;
@@ -136,54 +132,64 @@ namespace ult {
     extern u32 layerEdge;
     extern bool useRightAlignment;
     extern bool useSwipeToOpen;
+    // Optional deadzone calibration for swipe-to-open ("swipe_offset" in
+    // config.ini). Shifts the swipe start zone this many pixels inward from
+    // the screen edge (leftward when opening from the right edge). Read-only
+    // — never written back to config.ini. Default 0.
+    extern s32 swipeOffset;
     extern bool useLaunchCombos;
+    //extern bool useLaunchRecall;
+    //extern bool usePageRecall;
     extern bool useNotifications;
+    extern bool useNotificationsHotkey;
+    extern bool useStartupNotification;
+    extern bool silenceNotifications;
+    extern bool useSoundEffects;
+    extern bool useHapticFeedback;
+    extern bool useAutoNTPSync;
+    extern bool useStickNavigation;
     extern bool usePageSwap;
     extern std::atomic<bool> noClickableItems;
-
+    
+    extern bool useSwitch2Style;
     extern bool useDynamicLogo;
+    extern bool useDynamicTableColors;
     extern bool useSelectionBG;
     extern bool useSelectionText;
     extern bool useSelectionValue;
 
-
-    
-    // Define the duration boundaries (for smooth scrolling)
-    //extern const std::chrono::milliseconds initialInterval;  // Example initial interval
-    //extern const std::chrono::milliseconds shortInterval;    // Short interval after long hold
-    //extern const std::chrono::milliseconds transitionPoint; // Point at which the shortest interval is reached
-    
-
-
-    //constexpr std::chrono::milliseconds initialInterval = std::chrono::milliseconds(67);  // Example initial interval
-    //constexpr std::chrono::milliseconds shortInterval = std::chrono::milliseconds(10);    // Short interval after long hold
-    //constexpr std::chrono::milliseconds transitionPoint = std::chrono::milliseconds(2000); // Point at which the shortest interval is reached
-
-    // Function to interpolate between two durations
-    //std::chrono::milliseconds interpolateDuration(std::chrono::milliseconds start, std::chrono::milliseconds end, float t);
     
 #if IS_LAUNCHER_DIRECTIVE
     extern std::atomic<bool> overlayLaunchRequested;
     extern std::string requestedOverlayPath;
     extern std::string requestedOverlayArgs;
     extern std::mutex overlayLaunchMutex;
+
+    // Invoked synchronously (same call, same thread) right before an "open" package command
+    // requests an overlay launch, so main.cpp can snapshot the current PackageMenu return
+    // context to disk. Left null (and simply skipped) until main.cpp registers it in main().
+    // Plain function pointer (not std::function) so it is constant-initialized to nullptr —
+    // no static-initialization-order concerns when it's assigned during main.cpp's own init.
+    extern void (*openCommandInvokedCallback)();
 #endif
     
     
-    //#include <filesystem> // Comment out filesystem
     
     // CUSTOM SECTION START
-    //extern float backWidth, selectWidth, nextPageWidth;
     extern std::atomic<float> backWidth;
     extern std::atomic<float> selectWidth;
     extern std::atomic<float> nextPageWidth;
     extern std::atomic<bool> inMainMenu;
+    extern std::atomic<bool> inHiddenMode;
+    extern std::atomic<bool> inSettingsMenu;
+    extern std::atomic<bool> inSubSettingsMenu;
     extern std::atomic<bool> inOverlaysPage;
     extern std::atomic<bool> inPackagesPage;
     
+    extern std::atomic<bool> hasNextPageButton;
+
     extern bool firstBoot; // for detecting first boot
-    
-    //static std::unordered_map<std::string, std::string> hexSumCache;
+    extern bool reloadingBoot; // for detedting reloading boots
     
     // Define an atomic bool for interpreter completion
     extern std::atomic<bool> threadFailure;
@@ -193,10 +199,7 @@ namespace ult {
     extern std::atomic<bool> isHidden;
     extern std::atomic<bool> externalAbortCommands;
     
-    //bool progressAnimation = false;
     extern bool disableTransparency;
-    //bool useCustomWallpaper = false;
-    extern bool useMemoryExpansion;
     extern bool useOpaqueScreenshots;
     
     extern std::atomic<bool> onTrackBar;
@@ -239,10 +242,10 @@ namespace ult {
     #define KEY_SR HidNpadButton_AnySR
     #define KEY_LSTICK HidNpadButton_StickL
     #define KEY_RSTICK HidNpadButton_StickR
-    #define KEY_UP HidNpadButton_AnyUp
-    #define KEY_DOWN HidNpadButton_AnyDown
-    #define KEY_LEFT HidNpadButton_AnyLeft
-    #define KEY_RIGHT HidNpadButton_AnyRight
+    #define KEY_UP    (ult::useStickNavigation ? HidNpadButton_AnyUp    : HidNpadButton_Up)
+    #define KEY_DOWN  (ult::useStickNavigation ? HidNpadButton_AnyDown  : HidNpadButton_Down)
+    #define KEY_LEFT  (ult::useStickNavigation ? HidNpadButton_AnyLeft  : HidNpadButton_Left)
+    #define KEY_RIGHT (ult::useStickNavigation ? HidNpadButton_AnyRight : HidNpadButton_Right)
     
     #define SCRIPT_KEY HidNpadButton_Minus
     #define SYSTEM_SETTINGS_KEY HidNpadButton_Plus
@@ -292,10 +295,7 @@ namespace ult {
      *
      * Ordered as they should be displayed
      */
-    extern std::array<KeyInfo, 18> KEYS_INFO;
-
-    std::unordered_map<std::string, std::string> createButtonCharMap();
-    
+    extern const std::array<KeyInfo, 18> KEYS_INFO;
     extern std::unordered_map<std::string, std::string> buttonCharMap;
     
     
@@ -306,6 +306,7 @@ namespace ult {
     
     extern const std::string whiteColor;
     extern const std::string blackColor;
+    extern const std::string greyColor;
 
     extern std::atomic<bool> languageWasChanged;
     
@@ -339,6 +340,7 @@ namespace ult {
     extern std::string HIDE_OVERLAY;
     extern std::string HIDE_PACKAGE;
     extern std::string LAUNCH_ARGUMENTS;
+    extern std::string FORCE_AMS110_SUPPORT;
     extern std::string QUICK_LAUNCH;
     extern std::string BOOT_COMMANDS;
     extern std::string EXIT_COMMANDS;
@@ -357,29 +359,55 @@ namespace ult {
     extern std::string SOC_TEMPERATURE;
     extern std::string PCB_TEMPERATURE;
     extern std::string BACKDROP;
-    extern std::string DYNAMIC_COLORS;
+    extern std::string BORDER;
+    extern std::string DYNAMIC_BORDER;
+    extern std::string DYNAMIC_TEMPS;
     extern std::string CENTER_ALIGNMENT;
     extern std::string EXTENDED_BACKDROP;
     extern std::string MISCELLANEOUS;
-    //extern std::string MENU_ITEMS;
+
+    extern std::string INPUT_SETTINGS;
+    extern std::string LAUNCH_COMBOS;
+    extern std::string SWIPE_TO_OPEN;
+    extern std::string HAPTIC_FEEDBACK;
+    extern std::string STICK_NAVIGATION;
+    extern std::string HOLD_DURATION;
+
+    extern std::string FEATURE_SETTINGS;
+    extern std::string OPAQUE_SCREENSHOTS;
+    extern std::string RIGHT_SIDE_MODE;
+    extern std::string NTP_SYNC_DOWNLOADS;
+
     extern std::string MENU_SETTINGS;
+    extern std::string PACKAGES_MENU;
     extern std::string USER_GUIDE;
     extern std::string SHOW_HIDDEN;
     extern std::string SHOW_DELETE;
+    extern std::string SHOW_UNSUPPORTED;
     extern std::string PAGE_SWAP;
-    extern std::string RIGHT_SIDE_MODE;
     extern std::string OVERLAY_VERSIONS;
     extern std::string PACKAGE_VERSIONS;
     extern std::string CLEAN_VERSIONS;
-    //extern std::string VERSION_LABELS;
+
+    extern std::string THEME_SETTINGS;
+    extern std::string SWITCH_2_STYLE;
+    extern std::string DYNAMIC_LOGO;
+    extern std::string DYNAMIC_TABLES;
+    extern std::string SELECTION_BACKGROUND;
+    extern std::string SELECTION_TEXT;
+    extern std::string SELECTION_VALUE;
+    extern std::string LIBULTRAHAND_TITLES;
+    extern std::string LIBULTRAHAND_VERSIONS;
+    extern std::string PACKAGE_TITLES;
+    extern std::string IN_PACKAGE_TITLES;
+
     extern std::string KEY_COMBO;
     extern std::string MODE;
-    extern std::string MODES;
+    extern std::string LAUNCH_MODES;
     extern std::string LANGUAGE;
     extern std::string OVERLAY_INFO;
     extern std::string SOFTWARE_UPDATE;
     extern std::string UPDATE_ULTRAHAND;
-    extern std::string UPDATE_LANGUAGES;
     extern std::string SYSTEM;
     extern std::string DEVICE_INFO;
     extern std::string FIRMWARE;
@@ -389,23 +417,41 @@ namespace ult {
     extern std::string VENDOR;
     extern std::string MODEL;
     extern std::string STORAGE;
-    extern std::string NOTICE;
-    extern std::string UTILIZES;
 
-    extern std::string MEMORY_EXPANSION;
-    extern std::string REBOOT_REQUIRED;
+    extern std::string OVERLAY_MEMORY;
+    extern std::string NOT_ENOUGH_MEMORY;
+    extern std::string WALLPAPER_SUPPORT_DISABLED;
+    //extern std::string SOUND_SUPPORT_DISABLED;
+    extern std::string WALLPAPER_SUPPORT_ENABLED;
+    extern std::string SOUND_SUPPORT_ENABLED;
+    extern std::string EXIT_OVERLAY_SYSTEM;
+
+    extern std::string ULTRAHAND_ABOUT;
+    extern std::string ULTRAHAND_CREDITS_START;
+    extern std::string ULTRAHAND_CREDITS_END;
+
     extern std::string LOCAL_IP;
     extern std::string WALLPAPER;
     extern std::string THEME;
+    extern std::string SOUNDS;
     extern std::string DEFAULT;
     extern std::string ROOT_PACKAGE;
     extern std::string SORT_PRIORITY;
     extern std::string OPTIONS;
     extern std::string FAILED_TO_OPEN;
 
-    extern std::string LAUNCH_COMBOS;
     extern std::string NOTIFICATIONS;
-    extern std::string OPAQUE_SCREENSHOTS;
+    extern std::string NOTIFICATION_SETTINGS;
+    extern std::string SILENCE_NOTIFICATIONS;
+    extern std::string STARTUP_NOTIFICATION;
+    extern std::string MAX_SLOTS;
+    extern std::string API_NOTIFICATIONS;
+    extern std::string API_TOGGLE_HOTKEY;
+    extern std::string DISMISS_NOTIFICATION;
+    extern std::string API_TOGGLE;
+    extern std::string CLICK;
+    extern std::string TAP;
+    extern std::string HOLD_FOR_4S;
 
     extern std::string PACKAGE_INFO;
     extern std::string _TITLE;
@@ -414,7 +460,6 @@ namespace ult {
     extern std::string _ABOUT;
     extern std::string _CREDITS;
 
-    extern std::string USERGUIDE_OFFSET;
     extern std::string SETTINGS_MENU;
     extern std::string SCRIPT_OVERLAY;
     extern std::string STAR_FAVORITE;
@@ -422,36 +467,31 @@ namespace ult {
     extern std::string ON_MAIN_MENU;
     extern std::string ON_A_COMMAND;
     extern std::string ON_OVERLAY_PACKAGE;
-    extern std::string FEATURES;
-    extern std::string SWIPE_TO_OPEN;
-
-    extern std::string THEME_SETTINGS;
-    extern std::string DYNAMIC_LOGO;
-    extern std::string SELECTION_BACKGROUND;
-    extern std::string SELECTION_TEXT;
-    extern std::string SELECTION_VALUE;
-    extern std::string LIBULTRAHAND_TITLES;
-    extern std::string LIBULTRAHAND_VERSIONS;
-    extern std::string PACKAGE_TITLES;
 
     extern std::string ULTRAHAND_HAS_STARTED;
+    extern std::string ULTRAHAND_HAS_RESTARTED;
     extern std::string NEW_UPDATE_IS_AVAILABLE;
-    extern std::string REBOOT_IS_REQUIRED;
-    extern std::string HOLD_A_TO_DELETE;
-    extern std::string SELECTION_IS_EMPTY;
 
-    //extern std::string PACKAGE_VERSIONS;
-    //extern std::string PROGRESS_ANIMATION;
+    extern std::string DELETE_PACKAGE;
+    extern std::string DELETE_OVERLAY;
+    extern std::string SELECTION_IS_EMPTY;
+    extern std::string FORCED_SUPPORT_WARNING;
+
+    extern std::string TASK_IS_COMPLETE;
+    extern std::string TASK_HAS_FAILED;
 
     extern std::string REBOOT_TO;
     extern std::string REBOOT;
     extern std::string SHUTDOWN;
     extern std::string BOOT_ENTRY;
+    extern std::string INI_ENTRY;
     #endif
 
+    extern std::string INCOMPATIBLE_WARNING;
+    extern std::string OVERLAY_DOES_NOT_EXIST;
+    extern std::string SYSTEM_RAM;
     extern std::string FREE;
-
-    extern std::string DEFAULT_CHAR_WIDTH;
+    
     extern std::string UNAVAILABLE_SELECTION;
 
     extern std::string ON;
@@ -465,8 +505,6 @@ namespace ult {
     extern std::string GAP_1;
     extern std::string GAP_2;
     extern std::atomic<float> halfGap;
-
-    //extern std::string EMPTY;
 
     #if USING_WIDGET_DIRECTIVE
     extern std::string SUNDAY;
@@ -512,14 +550,9 @@ namespace ult {
     extern std::string DEC;
     #endif
     
-    #if IS_LAUNCHER_DIRECTIVE
     // Constant string definitions (English)
     void reinitializeLangVars();
-    #endif
     
-    
-    // Define the updateIfNotEmpty function
-    void updateIfNotEmpty(std::string& constant, const char* jsonKey, const json_t* jsonData);
     
     void parseLanguage(const std::string& langFile);
     
@@ -531,40 +564,20 @@ namespace ult {
     void applyLangReplacements(std::string& text, bool isValue = false);
     
     
-    
-    //// Map of character widths (pre-calibrated)
-    //extern std::unordered_map<wchar_t, float> characterWidths;
-    
-    //extern float defaultNumericCharWidth;
-    
-    
-    
     // Predefined hexMap
-    //extern const std::array<int, 256> hexMap;
-    inline constexpr std::array<int, 256> hexMap = [] {
-        std::array<int, 256> map = {0};
+    inline constexpr std::array<u8, 256> hexMap = [] {
+        std::array<u8, 256> map = {0};
         map['0'] = 0; map['1'] = 1; map['2'] = 2; map['3'] = 3; map['4'] = 4;
         map['5'] = 5; map['6'] = 6; map['7'] = 7; map['8'] = 8; map['9'] = 9;
         map['A'] = 10; map['B'] = 11; map['C'] = 12; map['D'] = 13; map['E'] = 14; map['F'] = 15;
         map['a'] = 10; map['b'] = 11; map['c'] = 12; map['d'] = 13; map['e'] = 14; map['f'] = 15;
         return map;
     }();
-    
-    
-    // Prepare a map of default settings
-    extern std::map<const std::string, std::string> defaultThemeSettingsMap;
-    
-    bool isNumericCharacter(char c);
-    
-    bool isValidHexColor(const std::string& hexColor);
-    
-    
-    
-    float calculateAmplitude(float x, float peakDurationFactor = 0.25f);
             
     
-    
+    extern std::atomic<bool> refreshWallpaperNow;
     extern std::atomic<bool> refreshWallpaper;
+    extern std::atomic<bool> refreshCombos;
     extern std::vector<u8> wallpaperData;
     extern std::atomic<bool> inPlot;
     
@@ -574,16 +587,11 @@ namespace ult {
     
     
     // Function to load the RGBA file into memory and modify wallpaperData directly
+    bool loadRGBA8888toRGBA4444(const std::string& filePath, u8* dst, size_t srcSize);
     void loadWallpaperFile(const std::string& filePath, s32 width = 448, s32 height = 720);
     void loadWallpaperFileWhenSafe();
 
     void reloadWallpaper();
-    
-    // Global variables for FPS calculation
-    //extern double lastTimeCount;
-    //extern int frameCount;
-    //extern float fps;
-    //extern double elapsedTime;
     
     
     extern std::atomic<bool> themeIsInitialized;
@@ -596,13 +604,9 @@ namespace ult {
     extern std::atomic<bool> shortTouchAndRelease;
     extern std::atomic<bool> longTouchAndRelease;
     extern std::atomic<bool> simulatedBack;
-    //extern bool simulatedBackComplete;
     extern std::atomic<bool> simulatedSelect;
-    //extern bool simulatedSelectComplete;
     extern std::atomic<bool> simulatedNextPage;
-    //extern std::atomic<bool> simulatedNextPageComplete;
     extern std::atomic<bool> simulatedMenu;
-    //extern bool simulatedMenuComplete;
     extern std::atomic<bool> stillTouching;
     extern std::atomic<bool> interruptedTouch;
     extern std::atomic<bool> touchInBounds;
@@ -616,15 +620,8 @@ namespace ult {
     extern bool powerCacheIsCharging;
     extern PsmSession powerSession;
     
-    // Define variables to store previous battery charge and time
-    //extern uint32_t prevBatteryCharge;
-    //extern s64 timeOut;
-    
-    
     extern std::atomic<uint32_t> batteryCharge;
     extern std::atomic<bool> isCharging;
-    
-    //constexpr std::chrono::seconds min_delay = std::chrono::seconds(3); // Minimum delay between checks
     
     bool powerGetDetails(uint32_t *_batteryCharge, bool *_isCharging);
     
@@ -668,19 +665,56 @@ namespace ult {
     
     
     // Widget settings
-    //static std::string hideClock, hideBattery, hidePCBTemp, hideSOCTemp;
-    extern bool hideClock, hideBattery, hidePCBTemp, hideSOCTemp, dynamicWidgetColors;
-    extern bool hideWidgetBackdrop, centerWidgetAlignment, extendedWidgetBackdrop;
+    extern bool hideClock, hideBattery, hidePCBTemp, hideSOCTemp, dynamicWidgetColors, dynamicWidgetBorder;
+    extern bool hideWidgetBackdrop, hideWidgetBorder, centerWidgetAlignment, extendedWidgetBackdrop;
 
     #if IS_LAUNCHER_DIRECTIVE
     void reinitializeWidgetVars();
     #endif
     
-    extern bool cleanVersionLabels, hideOverlayVersions, hidePackageVersions, useLibultrahandTitles, useLibultrahandVersions, usePackageTitles, usePackageVersions;
+    extern bool cleanVersionLabels, hideOverlayVersions, hidePackageVersions, useLibultrahandTitles, useLibultrahandVersions, usePackageTitles, usePackageVersions, useInPackageTitles;
     
+
+
+    // nx-ovlloader settings
+    enum class OverlayHeapSize : u64 {
+        Size_4MB = 0x400000,
+        Size_6MB = 0x600000,
+        Size_8MB = 0x800000
+    };
+    
+    // Static cache
+    struct HeapSizeCache {
+        bool initialized = false;
+        OverlayHeapSize cachedSize = OverlayHeapSize::Size_6MB;
+        u64 customSizeMB = 0;
+    };
+    extern HeapSizeCache heapSizeCache;
+    
+
+    // Helper function to convert MB to bytes
+    extern u64 mbToBytes(u32 mb);
+    
+    // Helper function to convert bytes to MB
+    extern u32 bytesToMB(u64 bytes);
+
+    // Implementation
+    OverlayHeapSize getCurrentHeapSize();
+    
+    extern OverlayHeapSize currentHeapSize;
+    
+    bool setOverlayHeapSize(OverlayHeapSize heapSize);
+    
+    // Implementation
+    bool requestOverlayExit();
+
+    bool requestOverlayReload();
+
     extern const std::string loaderInfo;
-    extern const std::string loaderTitle;
-    extern const bool expandedMemory;
+    extern std::string loaderTitle;
+    extern bool expandedMemory;
+    extern bool furtherExpandedMemory;
+    extern bool limitedMemory;
     
     extern std::string versionLabel;
     
@@ -696,17 +730,10 @@ namespace ult {
     extern std::atomic<s32> currentRow;
     
     
-    
-    static std::barrier inPlotBarrier(numThreads, [](){
-        inPlot.store(false, std::memory_order_release);
-    });
-
-
-    //extern std::atomic<unsigned int> barrierCounter;
-    //extern std::mutex barrierMutex;
-    //extern std::condition_variable barrierCV;
-    //
-    //extern void barrierWait();
+    struct InPlotBarrierCompletion {
+        void operator()() noexcept;
+    };
+    extern std::barrier<InPlotBarrierCompletion> inPlotBarrier;
     
 
     void initializeThemeVars();
@@ -715,5 +742,3 @@ namespace ult {
 
 
 }
-
-#endif

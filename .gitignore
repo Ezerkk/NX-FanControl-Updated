@@ -1,0 +1,26 @@
+# Build outputs
+out/
+**/build/
+lib/libfancontrol/lib/
+lib/libfancontrol/release/
+lib/libfancontrol/debug/
+
+# Compiled binaries & artifacts
+*.elf
+*.nro
+*.ovl
+*.nsp
+*.nso
+*.npdm
+*.nacp
+*.map
+*.o
+*.d
+*.a
+*.zip
+*.tar.bz2
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/

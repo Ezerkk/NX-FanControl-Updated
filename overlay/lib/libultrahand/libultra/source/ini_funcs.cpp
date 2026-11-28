@@ -14,7 +14,7 @@
  *   of the project's documentation and must remain intact.
  * 
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2024 ppkantorski
+ *  Copyright (c) 2023-2026 ppkantorski
  ********************************************************************************/
 
 #include <ini_funcs.hpp>
@@ -62,25 +62,19 @@ namespace ult {
 
         PackageHeader packageHeader;
         
-    #if !USING_FSTREAM_DIRECTIVE
         FILE* file = fopen(filePath.c_str(), "r");
         if (!file) {
             return packageHeader;
         }
         
-        char buffer[1024];
+        auto bufferPtr = std::make_unique<char[]>(1024);
+        char* buffer = bufferPtr.get();
         std::string line;
-    #else
-        std::ifstream file(filePath);
-        if (!file) {
-            return packageHeader;
-        }
-        
-        std::string line;
-    #endif
     
-        // Create field map once outside the loop
-        const std::map<std::string_view, std::string*> fieldMap = {
+        // Field prefixes paired with their target members. A plain array avoids
+        // instantiating std::map<std::string_view, std::string*> (smaller code, no
+        // per-call heap nodes); each line matches at most one prefix so order is moot.
+        const std::pair<std::string_view, std::string*> fieldMap[] = {
             {";title=", &packageHeader.title},
             {";display_title=", &packageHeader.display_title},
             {";version=", &packageHeader.version},
@@ -93,14 +87,13 @@ namespace ult {
         };
         
         int fieldsFound = 0;
-        const int totalFields = fieldMap.size();
+        const int totalFields = static_cast<int>(sizeof(fieldMap) / sizeof(fieldMap[0]));
         
         size_t startPos, endPos, first, last;
         std::string value;
-    
-    #if !USING_FSTREAM_DIRECTIVE
+
         size_t len;
-        while (fgets(buffer, sizeof(buffer), file) && fieldsFound < totalFields) {
+        while (fgets(buffer, 1024, file) && fieldsFound < totalFields) {
             // Reuse line string capacity instead of creating new string
             line.assign(buffer);
             
@@ -113,13 +106,6 @@ namespace ult {
                     line.pop_back();
                 }
             }
-    #else
-        while (getline(file, line) && fieldsFound < totalFields) {
-            // Remove carriage return if present
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-    #endif
             
             // Skip empty lines and non-comment lines
             if (line.empty() || line[0] != ';') {
@@ -169,10 +155,8 @@ namespace ult {
             // Clear line to reuse capacity
             line.clear();
         }
-    
-    #if !USING_FSTREAM_DIRECTIVE
+        
         fclose(file);
-    #endif
     
         return packageHeader;
     }
@@ -192,8 +176,6 @@ namespace ult {
         std::vector<std::string> out;
         
         if (str.empty()) return out;
-        
-        //out.reserve(std::count(str.begin(), str.end(), delim) + 1);
         
         const char* data = str.data();
         const char* end = data + str.size();
@@ -220,52 +202,75 @@ namespace ult {
      */
     std::map<std::string, std::map<std::string, std::string>> parseIni(const std::string &str) {
         std::map<std::string, std::map<std::string, std::string>> iniData;
+        std::string lastHeader;
+        lastHeader.reserve(64);
         
-        auto lines = split(str, '\n');
-        std::string lastHeader = "";
+        const char* lineStart = str.c_str();
+        const char* lineEnd;
+        const char* strEnd = lineStart + str.size();
         
-        //std::string trimmedLine;
+        auto isWhitespace = [](char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+        };
         
-        size_t delimiterPos;
-        //std::string key, value;
-        
-        std::string newLine1, newLine2;
-
-        for (auto& line : lines) {
-            trim(line);
-            
-            // Ignore empty lines and comments
-            if (line.empty() || line.front() == '#') {
-                // Clear line to reuse capacity
-                line.clear();
-                continue;
+        while (lineStart < strEnd) {
+            // Find line end
+            lineEnd = lineStart;
+            while (lineEnd < strEnd && *lineEnd != '\n') {
+                lineEnd++;
             }
             
-            if (line.front() == '[' && line.back() == ']') {
-                lastHeader = line.substr(1, line.size() - 2);
-                iniData[lastHeader]; // Ensures the section exists even if it remains empty
-
-            } else {
-                delimiterPos = line.find('=');
-                if (delimiterPos != std::string::npos) {
-                    //key = trim(trimmedLine.substr(0, delimiterPos));
-                    //value = trim(trimmedLine.substr(delimiterPos + 1));
-                    if (!lastHeader.empty()) {
-                        //iniData[lastHeader][key] = value;
-                        newLine1 = line.substr(0, delimiterPos);
-                        trim(newLine1);
-                        newLine2 = line.substr(delimiterPos + 1);
-                        trim(newLine2);
-                        iniData[lastHeader][newLine1] = newLine2;
-
-                        // Clear strings to reuse capacity
-                        newLine1.clear();
-                        newLine2.clear();
+            // Trim whitespace from start
+            while (lineStart < lineEnd && isWhitespace(*lineStart)) {
+                lineStart++;
+            }
+            
+            // Trim whitespace from end
+            while (lineEnd > lineStart && isWhitespace(*(lineEnd-1))) {
+                lineEnd--;
+            }
+            
+            size_t lineLen = lineEnd - lineStart;
+            
+            // Skip empty lines and comments
+            if (lineLen > 0 && *lineStart != '#') {
+                if (*lineStart == '[' && *(lineEnd-1) == ']') {
+                    // Section header
+                    lastHeader.assign(lineStart + 1, lineEnd - 1);
+                    iniData[lastHeader]; // Ensure section exists
+                } else if (!lastHeader.empty()) {
+                    // Key=value pair
+                    const char* eqPos = lineStart;
+                    while (eqPos < lineEnd && *eqPos != '=') {
+                        eqPos++;
+                    }
+                    
+                    if (eqPos < lineEnd) {
+                        // Trim key
+                        const char* keyStart = lineStart;
+                        const char* keyEnd = eqPos;
+                        while (keyStart < keyEnd && isWhitespace(*keyStart)) keyStart++;
+                        while (keyEnd > keyStart && isWhitespace(*(keyEnd-1))) keyEnd--;
+                        
+                        // Trim value
+                        const char* valStart = eqPos + 1;
+                        const char* valEnd = lineEnd;
+                        while (valStart < valEnd && isWhitespace(*valStart)) valStart++;
+                        while (valEnd > valStart && isWhitespace(*(valEnd-1))) valEnd--;
+                        
+                        iniData[lastHeader].emplace(
+                            std::string(keyStart, keyEnd),
+                            std::string(valStart, valEnd)
+                        );
                     }
                 }
             }
-            // Clear line to reuse capacity
-            line.clear();
+            
+            // Move to next line
+            lineStart = lineEnd;
+            if (lineStart < strEnd && *lineStart == '\n') {
+                lineStart++;
+            }
         }
         
         return iniData;
@@ -285,192 +290,66 @@ namespace ult {
     std::map<std::string, std::map<std::string, std::string>> getParsedDataFromIniFile(const std::string& configIniPath) {
         auto fileMutex = getFileMutex(configIniPath);
         std::shared_lock<std::shared_mutex> lock(*fileMutex);
-
-        std::map<std::string, std::map<std::string, std::string>> parsedData;
     
-    #if !USING_FSTREAM_DIRECTIVE
+        std::map<std::string, std::map<std::string, std::string>> parsedData;
+        
         FILE* file = fopen(configIniPath.c_str(), "r");
         if (!file) {
-            return parsedData;  // Return empty map if file cannot be opened
+            return parsedData;
         }
         
-        char buffer[1024];
-        std::string line;
-        std::string currentSection;
-        size_t delimiterPos;
+        auto bufferPtr = std::make_unique<char[]>(1024);
+        char* buffer = bufferPtr.get();
         std::string key, value;
+        key.reserve(64);
+        value.reserve(256);
         
-        // Cache iterator to current section to avoid repeated map lookups
         std::map<std::string, std::string>* currentSectionMap = nullptr;
         
-        size_t len;
-        const char* start;
-        const char* end;
-        
-        while (fgets(buffer, sizeof(buffer), file)) {
-            // More efficient newline removal
-            len = strlen(buffer);
+        while (fgets(buffer, 1024, file)) {
+            size_t len = strlen(buffer);
+            
             if (len > 0 && buffer[len-1] == '\n') {
-                buffer[len-1] = '\0';
-                --len;
-                if (len > 0 && buffer[len-1] == '\r') {
-                    buffer[len-1] = '\0';
-                    --len;
-                }
+                if (--len > 0 && buffer[len-1] == '\r') --len;
             }
             
-            // Early exit for empty lines
             if (len == 0) continue;
             
-            // Manual trim for better performance - find start of non-whitespace
-            start = buffer;
-            while (*start == ' ' || *start == '\t') ++start;
+            const char* start = buffer;
+            const char* end = buffer + len;
             
-            // Find end of non-whitespace (working backwards from known end)
-            end = buffer + len - 1;
-            while (end >= start && (*end == ' ' || *end == '\t')) --end;
+            while (start < end && (*start == ' ' || *start == '\t')) ++start;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
             
-            // Early exit for whitespace-only lines
-            if (end < start) continue;
+            if (start >= end) continue;
             
-            // Calculate trimmed length
-            len = end - start + 1;
-            
-            // Check for section header first (most efficient check)
-            if (*start == '[' && *end == ']') {
-                // Remove the brackets and set the current section
-                if (len > 2) {
-                    currentSection.assign(start + 1, len - 2);
-                    currentSectionMap = &parsedData[currentSection];
+            if (*start == '[' && end[-1] == ']') {
+                if (end - start > 2) {
+                    currentSectionMap = &parsedData[std::string(start + 1, end - 1)];
                 }
-                // Clear section string to reuse capacity
-                currentSection.clear();
-            } else if (currentSectionMap != nullptr) {
-                // Look for '=' delimiter - scan from start for efficiency
-                delimiterPos = 0;
-                const char* eq_pos = start;
-                while (eq_pos <= end && *eq_pos != '=') {
-                    ++eq_pos;
-                    ++delimiterPos;
-                }
+            } else if (currentSectionMap) {
+                const char* eq = start;
+                while (eq < end && *eq != '=') ++eq;
                 
-                if (eq_pos <= end) { // Found '=' delimiter
-                    // Extract key (start to delimiter)
-                    const char* key_end = eq_pos - 1;
-                    while (key_end >= start && (*key_end == ' ' || *key_end == '\t')) --key_end;
+                if (eq < end) {
+                    const char* key_end = eq;
+                    while (key_end > start && (key_end[-1] == ' ' || key_end[-1] == '\t')) --key_end;
                     
-                    if (key_end >= start) {
-                        key.assign(start, key_end - start + 1);
+                    if (key_end > start) {
+                        const char* val_start = eq + 1;
+                        while (val_start < end && (*val_start == ' ' || *val_start == '\t')) ++val_start;
                         
-                        // Extract value (after delimiter to end)
-                        const char* val_start = eq_pos + 1;
-                        while (val_start <= end && (*val_start == ' ' || *val_start == '\t')) ++val_start;
-                        
-                        if (val_start <= end) {
-                            value.assign(val_start, end - val_start + 1);
-                        } else {
-                            value.clear();
-                        }
-                        
-                        (*currentSectionMap)[key] = std::move(value);
+                        currentSectionMap->emplace(
+                            std::piecewise_construct,
+                            std::forward_as_tuple(start, key_end),
+                            std::forward_as_tuple(val_start, end)
+                        );
                     }
                 }
-                // Clear strings to reuse capacity
-                key.clear();
-                value.clear();
             }
         }
     
         fclose(file);
-    #else
-        std::ifstream configFile(configIniPath);
-        if (!configFile) {
-            return parsedData;  // Return empty map if file cannot be opened
-        }
-        
-        std::string line;
-        std::string currentSection;
-        size_t delimiterPos;
-        std::string key, value;
-        
-        size_t start, end, key_end, val_start;
-
-        // Cache iterator to current section to avoid repeated map lookups
-        std::map<std::string, std::string>* currentSectionMap = nullptr;
-    
-        while (getline(configFile, line)) {
-            // Remove carriage return if present (getline already removes \n)
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            
-            // Early exit for empty lines
-            if (line.empty()) continue;
-            
-            // Manual trim for better performance
-            start = 0;
-            end = line.length() - 1;
-            
-            // Find start of non-whitespace
-            while (start < line.length() && (line[start] == ' ' || line[start] == '\t')) {
-                ++start;
-            }
-            
-            // Early exit for whitespace-only lines
-            if (start >= line.length()) continue;
-            
-            // Find end of non-whitespace
-            while (end > start && (line[end] == ' ' || line[end] == '\t')) {
-                --end;
-            }
-            
-            // Check for section header first
-            if (line[start] == '[' && line[end] == ']') {
-                // Remove the brackets and set the current section
-                if (end > start + 1) {
-                    currentSection.assign(line, start + 1, end - start - 1);
-                    currentSectionMap = &parsedData[currentSection];
-                }
-                // Clear strings to reuse capacity
-                line.clear();
-                currentSection.clear();
-            } else if (currentSectionMap != nullptr) {
-                // Look for '=' delimiter within the trimmed range
-                delimiterPos = line.find('=', start);
-                if (delimiterPos != std::string::npos && delimiterPos <= end) {
-                    // Extract and trim key
-                    key_end = delimiterPos - 1;
-                    while (key_end > start && (line[key_end] == ' ' || line[key_end] == '\t')) {
-                        --key_end;
-                    }
-                    
-                    if (key_end >= start) {
-                        key.assign(line, start, key_end - start + 1);
-                        
-                        // Extract and trim value
-                        val_start = delimiterPos + 1;
-                        while (val_start <= end && (line[val_start] == ' ' || line[val_start] == '\t')) {
-                            ++val_start;
-                        }
-                        
-                        if (val_start <= end) {
-                            value.assign(line, val_start, end - val_start + 1);
-                        } else {
-                            value.clear();
-                        }
-                        
-                        (*currentSectionMap)[key] = std::move(value);
-                    }
-                }
-                // Clear strings to reuse capacity
-                line.clear();
-                key.clear();
-                value.clear();
-            }
-        }
-        
-        configFile.close();
-    #endif
     
         return parsedData;
     }
@@ -481,7 +360,8 @@ namespace ult {
      * @brief Parses an INI file and retrieves key-value pairs from a specific section.
      *
      * This function reads the contents of an INI file located at the specified path,
-     * and returns the key-value pairs within a specific section.
+     * and returns the key-value pairs within a specific section. Lines starting with
+     * # or ; are treated as comments and ignored.
      *
      * @param configIniPath The path to the INI file to be parsed.
      * @param sectionName The name of the section to retrieve key-value pairs from.
@@ -490,164 +370,69 @@ namespace ult {
     std::map<std::string, std::string> getKeyValuePairsFromSection(const std::string& configIniPath, const std::string& sectionName) {
         auto fileMutex = getFileMutex(configIniPath);
         std::shared_lock<std::shared_mutex> lock(*fileMutex);
-
+    
         std::map<std::string, std::string> sectionData;
     
-    #if !USING_FSTREAM_DIRECTIVE
+        
         FILE* file = fopen(configIniPath.c_str(), "r");
         if (!file) {
-            // logMessage("Failed to open the file: " + configIniPath);
-            return sectionData;  // Return empty map if file cannot be opened
+            return sectionData;
         }
         
-        char buffer[1024];
+        auto bufferPtr = std::make_unique<char[]>(1024);
+        char* buffer = bufferPtr.get();
         std::string line;
-        //line.reserve(1024); // Reserve to match buffer size
+        //line.reserve(256);
         
-        std::string currentSection;
-        //currentSection.reserve(64); // Reserve for section names
-        
-        size_t delimiterPos;
         std::string key, value;
-        //key.reserve(128); // Reserve for key names
-        //value.reserve(256); // Reserve for values
+        key.reserve(64);
+        value.reserve(128);
         
-        bool inTargetSection = false;  // To track if we're in the desired section
-
-        size_t len;
-
-        while (fgets(buffer, sizeof(buffer), file)) {
-            // More efficient newline removal
+        bool inTargetSection = false;
+        size_t len, delimiterPos;
+    
+        while (fgets(buffer, 1024, file)) {
+            // Remove newline characters
             len = strlen(buffer);
             if (len > 0 && buffer[len-1] == '\n') {
-                buffer[len-1] = '\0';
-                if (len > 1 && buffer[len-2] == '\r') {
-                    buffer[len-2] = '\0';
+                buffer[--len] = '\0';
+                if (len > 0 && buffer[len-1] == '\r') {
+                    buffer[--len] = '\0';
                 }
             }
             
-            line.assign(buffer); // More efficient than string constructor
+            line.assign(buffer);
             trim(line);
-    
-            if (line.empty()) {
-                line.clear(); // Clear even for empty lines
-                continue; // Skip empty lines
-            }
-    
+            
+            if (line.empty()) continue;
+            
+            // Skip comment lines
+            if (line[0] == '#' || line[0] == ';') continue;
+            
             if (line[0] == '[' && line.back() == ']') {
-                // More efficient section name extraction
-                currentSection.assign(line, 1, line.size() - 2);
-                // Check if this is the section we're interested in
-                inTargetSection = (currentSection == sectionName);
+                // Compare section directly without extraction
+                inTargetSection = (line.size() - 2 == sectionName.size() && 
+                                 line.compare(1, line.size() - 2, sectionName) == 0);
                 
-                // Early exit optimization: if we were in target section and hit a new section, we're done
                 if (!inTargetSection && !sectionData.empty()) {
-                    // Clear before breaking
-                    line.clear();
-                    currentSection.clear();
-                    break; // Found target section and processed it, no need to continue
+                    break;
                 }
-
-                // Clear strings to reuse capacity
-                line.clear();
-                currentSection.clear();
             } else if (inTargetSection) {
-                // Look for key-value pairs within the target section
                 delimiterPos = line.find('=');
                 if (delimiterPos != std::string::npos) {
-                    key.assign(line, 0, delimiterPos); // More efficient than substr
+                    key.assign(line, 0, delimiterPos);
                     trim(key);
-                    value.assign(line, delimiterPos + 1, std::string::npos); // More efficient than substr
+                    value.assign(line, delimiterPos + 1, std::string::npos);
                     trim(value);
-                    sectionData[std::move(key)] = std::move(value);  // Move semantics to avoid copies
-
-                    // Clear strings after moving to reuse capacity
-                    //key.clear();
-                    //value.clear();
+                    sectionData[std::move(key)] = std::move(value);
                 }
-                line.clear();
-            } else {
-                line.clear(); // Clear line when not in target section
             }
         }
-    
+        
         fclose(file);
-    #else
-        std::ifstream configFile(configIniPath);
-        if (!configFile) {
-            // logMessage("Failed to open the file: " + configIniPath);
-            return sectionData;  // Return empty map if file cannot be opened
-        }
-    
-        std::string line;
-        //line.reserve(1024); // Reserve for typical line length
-        
-        std::string currentSection;
-        //currentSection.reserve(64); // Reserve for section names
-        
-        size_t delimiterPos;
-        std::string key, value;
-        //key.reserve(128); // Reserve for key names
-        //value.reserve(256); // Reserve for values
-        
-        bool inTargetSection = false;  // To track if we're in the desired section
-    
-        while (getline(configFile, line)) {
-            // Remove carriage return if present (getline already removes \n)
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            
-            trim(line);
-    
-            if (line.empty()) {
-                line.clear(); // Clear even for empty lines
-                continue; // Skip empty lines
-            }
-    
-            if (line[0] == '[' && line.back() == ']') {
-                // More efficient section name extraction
-                currentSection.assign(line, 1, line.size() - 2);
-                // Check if this is the section we're interested in
-                inTargetSection = (currentSection == sectionName);
-                
-                // Early exit optimization: if we were in target section and hit a new section, we're done
-                if (!inTargetSection && !sectionData.empty()) {
-                    // Clear before breaking
-                    line.clear();
-                    currentSection.clear();
-                    break; // Found target section and processed it, no need to continue
-                }
-
-                // Clear strings to reuse capacity
-                line.clear();
-                currentSection.clear();
-            } else if (inTargetSection) {
-                // Look for key-value pairs within the target section
-                delimiterPos = line.find('=');
-                if (delimiterPos != std::string::npos) {
-                    key.assign(line, 0, delimiterPos); // More efficient than substr
-                    trim(key);
-                    value.assign(line, delimiterPos + 1, std::string::npos); // More efficient than substr
-                    trim(value);
-                    sectionData[std::move(key)] = std::move(value);  // Move semantics to avoid copies
-
-                    // Clear strings after moving to reuse capacity
-                    //key.clear();
-                    //value.clear();
-                }
-                line.clear();
-            } else {
-                line.clear(); // Clear line when not in target section
-            }
-        }
-        
-        configFile.close();
-    #endif
     
         return sectionData;
     }
-    
     
     
     /**
@@ -664,19 +449,20 @@ namespace ult {
 
         std::vector<std::string> sections;
     
-    #if !USING_FSTREAM_DIRECTIVE
+        
         FILE* file = fopen(filePath.c_str(), "r");
         if (!file) {
             return sections;
         }
     
-        char buffer[1024];
+        auto bufferPtr = std::make_unique<char[]>(1024);
+        char* buffer = bufferPtr.get();
         std::string line;
         //line.reserve(1024); // Add reservation for efficiency
         
         size_t len;
         std::string sectionName;
-        while (fgets(buffer, sizeof(buffer), file)) {
+        while (fgets(buffer, 1024, file)) {
             // CRITICAL FIX: Remove newlines from fgets
             len = strlen(buffer);
             if (len > 0 && buffer[len-1] == '\n') {
@@ -695,47 +481,49 @@ namespace ult {
                 sections.push_back(std::move(sectionName)); // Move for efficiency
             }
 
-            // Clear strings to reuse capacity
+            // Clear string to reuse capacity
             line.clear();
-            sectionName.clear();
         }
     
         fclose(file);
-    #else
-        std::ifstream file(filePath);
-        if (!file) {
-            return sections;
-        }
-    
-        std::string line;
-        //line.reserve(1024); // Add reservation for efficiency
-        
-        std::string sectionName;
-        while (std::getline(file, line)) {
-            // Remove carriage return if present
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            
-            trim(line);
-            
-            // Check if the line contains a section header
-            if (!line.empty() && line.front() == '[' && line.back() == ']') {
-                sectionName.assign(line, 1, line.size() - 2);
-                sections.push_back(std::move(sectionName));
-            }
-            // Clear strings to reuse capacity
-            line.clear();
-            sectionName.clear();
-        }
-        
-        file.close(); // Add explicit close
-    #endif
     
         return sections;
     }
     
-    
+    /**
+     * @brief Returns INI section names for ini_file_source (single path or wildcard merge).
+     *
+     * Single-file paths use parseSectionsFromIni unchanged. Wildcard paths enumerate matching
+     * files and merge section names (skips empty, deduplicates by first occurrence).
+     *
+     * The append overload writes into an existing vector, enabling chained ini_file_source
+     * declarations to accumulate sections with cross-call deduplication (first occurrence wins).
+     */
+    void parseSectionsFromIniPattern(const std::string& iniPathPattern, std::vector<std::string>& out, size_t maxItemsLimit) {
+        const auto appendDeduped = [&](std::vector<std::string> sections) {
+            for (auto& sectionName : sections) {
+                if (!sectionName.empty() &&
+                    std::find(out.begin(), out.end(), sectionName) == out.end()) {
+                    out.push_back(std::move(sectionName));
+                }
+            }
+        };
+
+        if (iniPathPattern.find('*') == std::string::npos) {
+            appendDeduped(parseSectionsFromIni(iniPathPattern));
+            return;
+        }
+
+        for (const auto& filePath : getFilesListByWildcards(iniPathPattern, maxItemsLimit)) {
+            appendDeduped(parseSectionsFromIni(filePath));
+        }
+    }
+
+    std::vector<std::string> parseSectionsFromIniPattern(const std::string& iniPathPattern, size_t maxItemsLimit) {
+        std::vector<std::string> out;
+        parseSectionsFromIniPattern(iniPathPattern, out, maxItemsLimit);
+        return out;
+    }
     
     /**
      * @brief Parses a specific value from a section and key in an INI file.
@@ -748,205 +536,80 @@ namespace ult {
     std::string parseValueFromIniSection(const std::string& filePath, const std::string& sectionName, const std::string& keyName) {
         auto fileMutex = getFileMutex(filePath);
         std::shared_lock<std::shared_mutex> lock(*fileMutex);
-
-        std::string value;
     
-    #if !USING_FSTREAM_DIRECTIVE
+        std::string value;
+        
         FILE* file = fopen(filePath.c_str(), "r");
         if (!file) {
             return value;
         }
-    
-        char buffer[1024];
-        std::string currentSection;
-        std::string currentKey;
         
-        //size_t delimiterPos;
+        auto bufferPtr = std::make_unique<char[]>(1024);
+        char* buffer = bufferPtr.get();
         bool inTargetSection = false;
-        bool wasInTargetSection = false; // Track if we've been in the target section
         
-        size_t len;
-        const char* start;
-        const char* end;
-        
-        while (fgets(buffer, sizeof(buffer), file)) {
-            // More efficient newline removal
-            len = strlen(buffer);
+        while (fgets(buffer, 1024, file)) {
+            size_t len = strlen(buffer);
+            
+            // Strip trailing newline/carriage return
             if (len > 0 && buffer[len-1] == '\n') {
-                buffer[len-1] = '\0';
-                --len;
-                if (len > 0 && buffer[len-1] == '\r') {
-                    buffer[len-1] = '\0';
-                    --len;
-                }
+                if (--len > 0 && buffer[len-1] == '\r') --len;
             }
             
-            // Early exit for empty lines
             if (len == 0) continue;
             
-            // Manual trim for better performance - find start of non-whitespace
-            start = buffer;
-            while (*start == ' ' || *start == '\t') ++start;
+            // Trim whitespace
+            const char* start = buffer;
+            const char* end = buffer + len;
             
-            // Find end of non-whitespace (working backwards from known end)
-            end = buffer + len - 1;
-            while (end >= start && (*end == ' ' || *end == '\t')) --end;
+            while (start < end && (*start == ' ' || *start == '\t')) ++start;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
             
-            // Early exit for whitespace-only lines
-            if (end < start) continue;
+            if (start >= end) continue;
             
-            // Calculate trimmed length
-            len = end - start + 1;
-            
-            // Check for section header first
-            if (*start == '[' && *end == ']') {
-                if (len > 2) {
-                    currentSection.assign(start + 1, len - 2);
-                    inTargetSection = (currentSection == sectionName);
+            // Section header
+            if (*start == '[' && end[-1] == ']') {
+                if (end - start > 2) {
+                    // Compare directly without constructing string
+                    const size_t sectionLen = end - start - 2;
+                    inTargetSection = (sectionLen == sectionName.length() && 
+                                       std::memcmp(start + 1, sectionName.data(), sectionLen) == 0);
                     
-                    // Early exit: if we WERE in target section and now we're not, key wasn't found
-                    if (wasInTargetSection && !inTargetSection) {
-                        break; // Left target section without finding key
-                    }
-                    
-                    if (inTargetSection) {
-                        wasInTargetSection = true;
+                    // Early exit: left target section without finding key
+                    if (!inTargetSection && value.empty() && sectionLen > 0) {
+                        // We passed a different section; if we already processed target, we're done
+                        // This is implicit - if inTargetSection was true before and now false, we already found it or it doesn't exist
+                        continue;
                     }
                 }
-                // Clear section string to reuse capacity
-                currentSection.clear();
             } else if (inTargetSection) {
-                // Look for '=' delimiter - scan from start for efficiency
-                const char* eq_pos = start;
-                while (eq_pos <= end && *eq_pos != '=') {
-                    ++eq_pos;
-                }
+                // Find '=' delimiter
+                const char* eq = start;
+                while (eq < end && *eq != '=') ++eq;
                 
-                if (eq_pos <= end) { // Found '=' delimiter
-                    // Extract and trim key
-                    const char* key_end = eq_pos - 1;
-                    while (key_end >= start && (*key_end == ' ' || *key_end == '\t')) --key_end;
+                if (eq < end) {
+                    // Trim key
+                    const char* key_end = eq;
+                    while (key_end > start && (key_end[-1] == ' ' || key_end[-1] == '\t')) --key_end;
                     
-                    if (key_end >= start) {
-                        currentKey.assign(start, key_end - start + 1);
+                    if (key_end > start) {
+                        const size_t keyLen = key_end - start;
                         
-                        if (currentKey == keyName) {
-                            // Extract and trim value
-                            const char* val_start = eq_pos + 1;
-                            while (val_start <= end && (*val_start == ' ' || *val_start == '\t')) ++val_start;
+                        // Compare directly without constructing string
+                        if (keyLen == keyName.length() && std::memcmp(start, keyName.data(), keyLen) == 0) {
+                            // Trim value
+                            const char* val_start = eq + 1;
+                            while (val_start < end && (*val_start == ' ' || *val_start == '\t')) ++val_start;
                             
-                            if (val_start <= end) {
-                                value.assign(val_start, end - val_start + 1);
-                            }
-                            currentKey.clear(); // Clear before breaking
-                            // Found the key, exit
-                            break;
+                            value.assign(val_start, end);
+                            break; // Found it, exit immediately
                         }
                     }
                 }
-                // Clear key string to reuse capacity
-                currentKey.clear();
             }
         }
     
         fclose(file);
-    #else
-        std::ifstream file(filePath);
-        if (!file) {
-            return value;
-        }
-        
-        std::string line;
-        std::string currentSection;
-        std::string currentKey;
-        
-        size_t delimiterPos;
-        bool inTargetSection = false;
-        bool wasInTargetSection = false; // Track if we've been in the target section
-        
-        size_t start, end, key_end, val_start;
-        while (std::getline(file, line)) {
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            
-            // Early exit for empty lines
-            if (line.empty()) continue;
-            
-            // Manual trim for better performance
-            start = 0;
-            end = line.length() - 1;
-            
-            // Find start of non-whitespace
-            while (start < line.length() && (line[start] == ' ' || line[start] == '\t')) {
-                ++start;
-            }
-            
-            // Early exit for whitespace-only lines
-            if (start >= line.length()) continue;
-            
-            // Find end of non-whitespace
-            while (end > start && (line[end] == ' ' || line[end] == '\t')) {
-                --end;
-            }
-            
-            // Check for section header first
-            if (line[start] == '[' && line[end] == ']') {
-                if (end > start + 1) {
-                    currentSection.assign(line, start + 1, end - start - 1);
-                    inTargetSection = (currentSection == sectionName);
-                    
-                    // Early exit: if we WERE in target section and now we're not, key wasn't found
-                    if (wasInTargetSection && !inTargetSection) {
-                        // Clear strings to reuse capacity
-                        line.clear();
-                        currentSection.clear();
-                        break; // Left target section without finding key
-                    }
-                    
-                    if (inTargetSection) {
-                        wasInTargetSection = true;
-                    }
-                }
-                // Clear strings to reuse capacity
-                line.clear();
-                currentSection.clear();
-            } else if (inTargetSection) {
-                // Look for '=' delimiter within the trimmed range
-                delimiterPos = line.find('=', start);
-                if (delimiterPos != std::string::npos && delimiterPos <= end) {
-                    // Extract and trim key
-                    key_end = delimiterPos - 1;
-                    while (key_end > start && (line[key_end] == ' ' || line[key_end] == '\t')) {
-                        --key_end;
-                    }
-                    
-                    if (key_end >= start) {
-                        currentKey.assign(line, start, key_end - start + 1);
-                        
-                        if (currentKey == keyName) {
-                            // Extract and trim value
-                            val_start = delimiterPos + 1;
-                            while (val_start <= end && (line[val_start] == ' ' || line[val_start] == '\t')) {
-                                ++val_start;
-                            }
-                            
-                            if (val_start <= end) {
-                                value.assign(line, val_start, end - val_start + 1);
-                            }
-                            // Found the key, exit
-                            break;
-                        }
-                    }
-                }
-                // Clear strings to reuse capacity
-                line.clear();
-                currentKey.clear();
-            }
-        }
-    
-        file.close();
-    #endif
     
         return value;
     }
@@ -965,8 +628,7 @@ namespace ult {
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
 
         const std::string tempPath = filePath + ".tmp";
-    
-    #if !USING_FSTREAM_DIRECTIVE
+        
         FILE* inputFile = fopen(filePath.c_str(), "r");
         if (!inputFile) {
             #if USING_LOGGING_DIRECTIVE
@@ -987,15 +649,15 @@ namespace ult {
         }
     
         // Declare all variables outside the loop
-        char line[1024];
+        auto linePtr = std::make_unique<char[]>(1024);
+        char* line = linePtr.get();
         std::string lineStr;
-        //lineStr.reserve(1024);
         
         bool isNewSection = false;
         bool isSection = false;
         size_t len = 0;
         
-        while (fgets(line, sizeof(line), inputFile)) {
+        while (fgets(line, 1024, inputFile)) {
             // Efficient newline removal
             len = strlen(line);
             if (len > 0 && line[len-1] == '\n') {
@@ -1027,59 +689,6 @@ namespace ult {
     
         fclose(inputFile);
         fclose(outputFile);
-    #else
-        std::ifstream inputFile(filePath);
-        if (!inputFile) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Failed to open the input file: " + filePath);
-            #endif
-            return;
-        }
-    
-        std::ofstream outputFile(tempPath);
-        if (!outputFile) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Failed to create the output file: " + tempPath);
-            #endif
-            return;
-        }
-    
-        // Declare all variables outside the loop
-        std::string line;
-        //line.reserve(1024);
-        
-        bool isNewSection = false;
-        bool isSection = false;
-    
-        while (std::getline(inputFile, line)) {
-            // Remove carriage return if present
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            
-            trim(line);
-            
-            if (!line.empty()) {
-                isSection = (line[0] == '[' && line.back() == ']');
-                
-                if (isSection) {
-                    if (isNewSection) {
-                        outputFile << '\n';
-                    }
-                    isNewSection = true;
-                }
-                
-                outputFile << line << '\n';
-            }
-            // Clear string to reuse capacity
-            line.clear();
-        }
-        
-        inputFile.close();
-        outputFile.close();
-    #endif
     
         // Replace the original file with the temp file with error checking
         if (std::remove(filePath.c_str()) != 0) {
@@ -1120,13 +729,10 @@ namespace ult {
         auto fileMutex = getFileMutex(fileToEdit);
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
 
-        std::ios::sync_with_stdio(false);  // Disable synchronization between C++ and C I/O.
-    
         if (!isFile(fileToEdit)) {
             createDirectory(getParentDirFromPath(fileToEdit));
         }
-    
-    #if !USING_FSTREAM_DIRECTIVE
+        
         FILE* configFile = fopen(fileToEdit.c_str(), "r");
         if (!configFile) {
             configFile = fopen(fileToEdit.c_str(), "w"); // Create a new file if it doesn't exist
@@ -1138,7 +744,8 @@ namespace ult {
         }
     
         StringStream buffer(""); // Use StringStream to collect results
-        char line[1024];
+        auto linePtr = std::make_unique<char[]>(1024);
+        char* line = linePtr.get();
         bool sectionFound = false;
         bool keyFound = false;
         bool firstSection = true;  // Flag to control new line before first section
@@ -1152,7 +759,7 @@ namespace ult {
         const char* end;
         
         size_t key_start, key_end;
-        while (fgets(line, sizeof(line), configFile)) {
+        while (fgets(line, 1024, configFile)) {
             // More efficient newline removal
             len = strlen(line);
             if (len > 0 && line[len-1] == '\n') {
@@ -1254,128 +861,6 @@ namespace ult {
             fputs(buffer.str().c_str(), outFile);
             fclose(outFile);
         }
-    #else
-        std::ifstream configFile(fileToEdit);
-        StringStream buffer(""); // Use StringStream to collect results
-    
-        if (!configFile) {
-            std::ofstream outFile(fileToEdit);
-            outFile << "[" << desiredSection << "]\n" << desiredKey << "=" << desiredValue << '\n';
-            return;
-        }
-    
-        std::string line;
-        bool sectionFound = false;
-        bool keyFound = false;
-        bool firstSection = true;  // Flag to control new line before first section
-        std::string currentSection;
-        
-        size_t delimiterPos;
-        std::string key;
-        
-        size_t start, end, key_start, key_end;
-        while (std::getline(configFile, line)) {
-            // Remove carriage return if present (getline already removes \n)
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            
-            // Early exit for empty lines
-            if (line.empty()) continue;
-            
-            // Manual trim for better performance
-            start = 0;
-            end = line.length() - 1;
-            
-            // Find start of non-whitespace
-            while (start < line.length() && (line[start] == ' ' || line[start] == '\t')) {
-                ++start;
-            }
-            
-            // Early exit for whitespace-only lines
-            if (start >= line.length()) continue;
-            
-            // Find end of non-whitespace
-            while (end > start && (line[end] == ' ' || line[end] == '\t')) {
-                --end;
-            }
-            
-            // Create trimmed line if needed
-            if (start > 0 || end < line.length() - 1) {
-                line.assign(line, start, end - start + 1);
-            }
-    
-            if (line[0] == '[' && line.back() == ']') {
-                if (sectionFound && !keyFound) {
-                    buffer << desiredKey << "=" << desiredValue << '\n';  // Add missing key-value pair
-                    keyFound = true;
-                }
-                if (!firstSection) {
-                    buffer << '\n';  // Add a newline before the start of a new section
-                }
-                currentSection.assign(line, 1, line.size() - 2);
-                sectionFound = (currentSection == desiredSection);
-                buffer << line << '\n';
-                firstSection = false;
-
-                // Clear strings to reuse capacity
-                line.clear();
-                currentSection.clear();
-                continue;
-            }
-    
-            if (sectionFound && !keyFound) {
-                delimiterPos = line.find('=');
-                if (delimiterPos != std::string::npos) {
-                    // Extract and trim key manually for better performance
-                    key_start = 0;
-                    key_end = delimiterPos - 1;
-                    
-                    // Find start of key (skip leading whitespace)
-                    while (key_start < delimiterPos && (line[key_start] == ' ' || line[key_start] == '\t')) {
-                        ++key_start;
-                    }
-                    
-                    // Find end of key (skip trailing whitespace)
-                    while (key_end > key_start && (line[key_end] == ' ' || line[key_end] == '\t')) {
-                        --key_end;
-                    }
-                    
-                    if (key_end >= key_start) {
-                        key.assign(line, key_start, key_end - key_start + 1);
-                        
-                        if (key == desiredKey) {
-                            keyFound = true;
-                            // Build the replacement line more efficiently
-                            line.assign(desiredNewKey.empty() ? desiredKey : desiredNewKey);
-                            line += '=';
-                            line += desiredValue;
-                        }
-                    }
-                }
-            }
-    
-            buffer << line << '\n';
-
-            // Clear strings to reuse capacity
-            line.clear();
-            key.clear();
-        }
-    
-        if (!sectionFound && !keyFound) {
-            if (!firstSection) buffer << '\n';  // Ensure newline before adding a new section, unless it's the first section
-            buffer << '[' << desiredSection << ']' << '\n';
-            buffer << desiredKey << "=" << desiredValue << '\n';
-        } else if (!keyFound) {
-            buffer << desiredKey << "=" << desiredValue << '\n';
-        }
-    
-        configFile.close();
-    
-        std::ofstream outFile(fileToEdit);
-        outFile << buffer.str();
-        outFile.close();
-    #endif
     }
     
     
@@ -1393,7 +878,6 @@ namespace ult {
      */
     void setIniFileValue(const std::string& fileToEdit, const std::string& desiredSection, const std::string& desiredKey, const std::string& desiredValue, const std::string& comment) {
         setIniFile(fileToEdit, desiredSection, desiredKey, desiredValue, "", comment);
-        //cleanIniFormatting(fileToEdit);
     }
     
     /**
@@ -1410,7 +894,6 @@ namespace ult {
      */
     void setIniFileKey(const std::string& fileToEdit, const std::string& desiredSection, const std::string& desiredKey, const std::string& desiredNewKey, const std::string& comment) {
         setIniFile(fileToEdit, desiredSection, desiredKey, "", desiredNewKey, comment);
-        //cleanIniFormatting(fileToEdit);
     }
     
     
@@ -1428,7 +911,6 @@ namespace ult {
         auto fileMutex = getFileMutex(filePath);
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
 
-    #if !USING_FSTREAM_DIRECTIVE
         FILE* inputFile = fopen(filePath.c_str(), "r");
         if (!inputFile) {
             // Create new file with just the section if file doesn't exist
@@ -1462,16 +944,16 @@ namespace ult {
         const size_t fullSectionLen = sectionNameLen + 2; // [ + sectionName + ]
         
         // Declare all variables outside the loop
-        char line[1024];
+        auto linePtr = std::make_unique<char[]>(1024);
+        char* line = linePtr.get();
         bool sectionExists = false;
         size_t len = 0;
-        //const char* start;
         const char* end;
         
         size_t content_len;
 
         // First pass: check if section exists and copy all content
-        while (fgets(line, sizeof(line), inputFile)) {
+        while (fgets(line, 1024, inputFile)) {
             len = strlen(line);
             
             // Optimize section detection without string copying
@@ -1523,85 +1005,7 @@ namespace ult {
     
         fclose(inputFile);
         fclose(tempFile);
-    
-    #else
-        std::ifstream inputFile(filePath);
-        if (!inputFile) {
-            // Create new file with just the section if file doesn't exist
-            std::ofstream newFile(filePath);
-            if (newFile) {
-                newFile << "[" << sectionName << "]\n";
-            }
-            #if USING_LOGGING_DIRECTIVE
-            else {
-                if (!disableLogging)
-                    logMessage("Error: Failed to create new INI file.");
-            }
-            #endif
-            return;
-        }
-    
-        const std::string tempPath = filePath + ".tmp";
-        std::ofstream tempFile(tempPath);
-        if (!tempFile) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Error: Failed to create a temporary file.");
-            #endif
-            return;
-        }
-    
-        // Pre-calculate section comparison values
-        const size_t sectionNameLen = sectionName.length();
-        const size_t fullSectionLen = sectionNameLen + 2; // [ + sectionName + ]
         
-        // Declare variables outside the loop
-        std::string line;
-        bool sectionExists = false;
-        
-        size_t end_pos, content_len;
-        // Read entire file and check for section
-        while (std::getline(inputFile, line)) {
-            // Optimize section detection
-            if (line.length() >= fullSectionLen && line[0] == '[') {
-                // Find end of content (excluding carriage return)
-                end_pos = line.length() - 1;
-                if (line[end_pos] == '\r') --end_pos;
-                
-                // Check if this could be our section
-                if (end_pos < line.length() && line[end_pos] == ']') {
-                    content_len = end_pos + 1;
-                    if (content_len == fullSectionLen) {
-                        // Direct comparison - much faster than string creation
-                        if (line.compare(1, sectionNameLen, sectionName) == 0) {
-                            sectionExists = true;
-                            // Early optimization: write remaining file and exit loop
-                            tempFile << line << '\n';
-                            
-                            // Copy rest of file efficiently
-                            while (std::getline(inputFile, line)) {
-                                tempFile << line << '\n';
-                                line.clear(); // Clear to reuse capacity
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-            
-            tempFile << line << '\n';
-            line.clear(); // Clear to reuse capacity
-        }
-    
-        // If the section does not exist, add it
-        if (!sectionExists) {
-            tempFile << "[" << sectionName << "]\n";
-        }
-    
-        inputFile.close();
-        tempFile.close();
-    #endif
-    
         // Replace the original file with the temp file
         if (std::remove(filePath.c_str()) != 0) {
             #if USING_LOGGING_DIRECTIVE
@@ -1637,7 +1041,6 @@ namespace ult {
         auto fileMutex = getFileMutex(filePath);
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
 
-    #if !USING_FSTREAM_DIRECTIVE
         FILE* configFile = fopen(filePath.c_str(), "r");
         if (!configFile) {
             #if USING_LOGGING_DIRECTIVE
@@ -1657,12 +1060,13 @@ namespace ult {
             fclose(configFile);
             return;
         }
-    
-        char line[1024];
+        
+        auto linePtr = std::make_unique<char[]>(1024);
+        char* line = linePtr.get();
         std::string sectionName;
         std::string lineStr;
 
-        while (fgets(line, sizeof(line), configFile)) {
+        while (fgets(line, 1024, configFile)) {
             lineStr = line;
             trim(lineStr); // Modifying lineStr directly
             sectionName.clear();
@@ -1677,40 +1081,6 @@ namespace ult {
     
         fclose(configFile);
         fclose(tempFile);
-    #else
-        std::ifstream configFile(filePath);
-        if (!configFile) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Failed to open the input file: " + filePath);
-            #endif
-            return;
-        }
-    
-        std::string tempPath = filePath + ".tmp";
-        std::ofstream tempFile(tempPath);
-        if (!tempFile) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Failed to create the temporary file: " + tempPath);
-            #endif
-            return;
-        }
-    
-        std::string line, sectionName;
-        while (getline(configFile, line)) {
-            trim(line);
-            if (!line.empty() && line.front() == '[' && line.back() == ']') {
-                sectionName = line.substr(1, line.length() - 2);
-                tempFile << "[" << (sectionName == currentSectionName ? newSectionName : sectionName) << "]\n";
-            } else {
-                tempFile << line << '\n';
-            }
-        }
-    
-        configFile.close();
-        tempFile.close();
-    #endif
     
         // Replace the original file with the modified temporary file
         if (remove(filePath.c_str()) != 0) {
@@ -1744,7 +1114,6 @@ namespace ult {
         auto fileMutex = getFileMutex(filePath);
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
 
-    #if !USING_FSTREAM_DIRECTIVE
         FILE* configFile = fopen(filePath.c_str(), "r");
         if (!configFile) {
             #if USING_LOGGING_DIRECTIVE
@@ -1769,7 +1138,8 @@ namespace ult {
         const size_t sectionNameLen = sectionName.length();
         const size_t fullSectionLen = sectionNameLen + 2; // [ + sectionName + ]
     
-        char line[1024];
+        auto linePtr = std::make_unique<char[]>(1024);
+        char* line = linePtr.get();
         std::string currentSection;
         bool inSectionToRemove = false;
         
@@ -1778,7 +1148,7 @@ namespace ult {
         const char* end;
         
         size_t trimmed_len;
-        while (fgets(line, sizeof(line), configFile)) {
+        while (fgets(line, 1024, configFile)) {
             len = strlen(line);
             
             // Early exit for empty lines
@@ -1831,91 +1201,6 @@ namespace ult {
     
         fclose(configFile);
         fclose(tempFile);
-    #else
-        std::ifstream configFile(filePath);
-        if (!configFile) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Failed to open the input file: " + filePath);
-            #endif
-            return;
-        }
-    
-        std::string tempPath = filePath + ".tmp";
-        std::ofstream tempFile(tempPath);
-        if (!tempFile) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Failed to create the temporary file: " + tempPath);
-            #endif
-            return;
-        }
-    
-        // Pre-calculate section comparison values
-        const size_t sectionNameLen = sectionName.length();
-        const size_t fullSectionLen = sectionNameLen + 2; // [ + sectionName + ]
-    
-        std::string line, currentSection;
-        bool inSectionToRemove = false;
-
-        size_t start, end, trimmed_len;
-        while (getline(configFile, line)) {
-            // Early exit for empty lines
-            if (line.empty()) {
-                if (!inSectionToRemove) {
-                    tempFile << line << '\n';
-                }
-                continue;
-            }
-            
-            // Manual trim for better performance
-            start = 0;
-            end = line.length() - 1;
-            
-            // Find start of non-whitespace
-            while (start < line.length() && (line[start] == ' ' || line[start] == '\t')) {
-                ++start;
-            }
-            
-            // Find end of non-whitespace (excluding carriage return)
-            while (end > start && (line[end] == ' ' || line[end] == '\t' || line[end] == '\r')) {
-                --end;
-            }
-            
-            // Early exit for whitespace-only lines
-            if (start >= line.length() || end < start) {
-                if (!inSectionToRemove) {
-                    tempFile << line << '\n';
-                }
-                continue;
-            }
-            
-            // Calculate trimmed length
-            trimmed_len = end - start + 1;
-            
-            // Check if this is a section header
-            if (trimmed_len >= 3 && line[start] == '[' && line[end] == ']') {
-                // Optimize section detection with direct comparison
-                if (trimmed_len == fullSectionLen) {
-                    // Direct string comparison - much faster than substr + comparison
-                    if (line.compare(start + 1, sectionNameLen, sectionName) == 0) {
-                        inSectionToRemove = true;
-                        continue; // Skip writing this section header
-                    }
-                }
-                
-                // Different section - not the one to remove
-                inSectionToRemove = false;
-                tempFile << line << '\n';
-            } else if (!inSectionToRemove) {
-                tempFile << line << '\n';
-            }
-            // If inSectionToRemove is true, skip writing this line
-        }
-    
-        configFile.close();
-        tempFile.close();
-    #endif
     
         // Replace the original file with the temp file
         if (remove(filePath.c_str()) != 0) {
@@ -1942,7 +1227,6 @@ namespace ult {
         auto fileMutex = getFileMutex(filePath);
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
 
-    #if !USING_FSTREAM_DIRECTIVE
         FILE* configFile = fopen(filePath.c_str(), "r");
         if (!configFile) {
             #if USING_LOGGING_DIRECTIVE
@@ -1964,23 +1248,17 @@ namespace ult {
         }
     
         // Declare all variables outside the loop for efficiency
-        char line[1024];
+        auto linePtr = std::make_unique<char[]>(1024);
+        char* line = linePtr.get();
         std::string currentSection;
-        //currentSection.reserve(64);
-        
         std::string lineStr;
-        //lineStr.reserve(1024);
-        
         std::string trimmedLine;
-        //trimmedLine.reserve(1024);
-        
         std::string lineKey;
-        //lineKey.reserve(128);
         
         bool inTargetSection = false;
         size_t eqPos;
         
-        while (fgets(line, sizeof(line), configFile)) {
+        while (fgets(line, 1024, configFile)) {
             lineStr.assign(line);
             
             // Create a trimmed copy for parsing
@@ -2015,74 +1293,7 @@ namespace ult {
     
         fclose(configFile);
         fclose(tempFile);
-    #else
-        std::ifstream configFile(filePath);
-        if (!configFile) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Failed to open the input file: " + filePath);
-            #endif
-            return;
-        }
-    
-        std::string tempPath = filePath + ".tmp";
-        std::ofstream tempFile(tempPath);
-        if (!tempFile) {
-            #if USING_LOGGING_DIRECTIVE
-            if (!disableLogging)
-                logMessage("Failed to create the temporary file: " + tempPath);
-            #endif
-            return;
-        }
-    
-        // Declare all variables outside the loop for efficiency
-        std::string line;
-        //line.reserve(1024);
-        
-        std::string currentSection;
-        //currentSection.reserve(64);
-        
-        std::string trimmedLine;
-        //trimmedLine.reserve(1024);
-        
-        std::string lineKey;
-        //lineKey.reserve(128);
-        
-        bool inTargetSection = false;
-        size_t eqPos;
-    
-        while (getline(configFile, line)) {
-            trimmedLine = line;
-            // Remove carriage return if present
-            if (!trimmedLine.empty() && trimmedLine.back() == '\r') {
-                trimmedLine.pop_back();
-            }
-            trim(trimmedLine);
-    
-            if (!trimmedLine.empty() && trimmedLine.front() == '[' && trimmedLine.back() == ']') {
-                currentSection.assign(trimmedLine, 1, trimmedLine.length() - 2);
-                inTargetSection = (currentSection == sectionName);
-                tempFile << line << '\n';
-            } else if (inTargetSection) {
-                // Better key matching that handles spaces
-                eqPos = trimmedLine.find('=');
-                if (eqPos != std::string::npos) {
-                    lineKey.assign(trimmedLine, 0, eqPos);
-                    trim(lineKey);
-                    if (lineKey == keyName) {
-                        continue; // Skip this line
-                    }
-                }
-                tempFile << line << '\n';
-            } else {
-                tempFile << line << '\n';
-            }
-        }
-    
-        configFile.close();
-        tempFile.close();
-    #endif
-    
+
         // Replace the original file with the temp file
         if (remove(filePath.c_str()) != 0) {
             #if USING_LOGGING_DIRECTIVE
@@ -2100,44 +1311,26 @@ namespace ult {
         }
     }
     
-    //void saveIniFileData(const std::string& filePath, const std::map<std::string, std::map<std::string, std::string>>& data) {
-    //    std::ofstream file(filePath);
-    //    if (!file.is_open()) {
-    //        // Handle error: could not open file
-    //        return;
-    //    }
-    //
-    //    for (const auto& section : data) {
-    //        file << "[" << section.first << "]\n";
-    //        for (const auto& kv : section.second) {
-    //            file << kv.first << "=" << kv.second << "\n";
-    //        }
-    //        file << "\n"; // Separate sections with a newline
-    //    }
-    //
-    //    file.close();
-    //}
     
-    
-    void syncIniValue(std::map<std::string, std::map<std::string, std::string>>& packageConfigData,
+    bool syncIniValue(std::map<std::string, std::map<std::string, std::string>>& packageConfigData,
                        const std::string& packageConfigIniPath,
                        const std::string& optionName,
                        const std::string& key,
                        std::string& value) {
         auto optionIt = packageConfigData.find(optionName);
+        
+        // Check if option exists and has the key
         if (optionIt != packageConfigData.end()) {
             auto it = optionIt->second.find(key);
             if (it != optionIt->second.end()) {
-                value = it->second;  // Update value only if the key exists
-            //} else {
-            //    setIniFileValue(packageConfigIniPath, optionName, key, value); // Set INI file value if key not found
-            //}
-            } else {
-                // Key not found - add it to in-memory data and save entire structure
-                packageConfigData[optionName][key] = value;
-                saveIniFileData(packageConfigIniPath, packageConfigData);
+                value = it->second;  // Load existing value from config
+                return false;  // Value exists, we're done
             }
         }
+        
+        // Key/section doesn't exist - add it (will be saved later in batch)
+        packageConfigData[optionName][key] = value;
+        return true;
     }
     
     
@@ -2153,8 +1346,6 @@ namespace ult {
         const char* const data = line.data();
         const char* const end = data + line.length();
         const char* pos = data;
-        
-        //commandParts.reserve(8);
         
         while (pos < end) {
             // Skip leading whitespace
@@ -2180,16 +1371,22 @@ namespace ult {
                 
                 argEnd = pos;
                 if (pos < end) ++pos; // Skip closing quote
+
+                // Always push quoted tokens, even empty ones ('' or "" are valid
+                // empty labels used in table rows to produce a blank left column).
+                commandParts.emplace_back(argStart, argEnd - argStart);
             } else {
                 // Unquoted argument
                 while (pos < end && *pos != ' ' && *pos != '\t' && *pos != '\'' && *pos != '"') {
                     ++pos;
                 }
                 argEnd = pos;
-            }
-            
-            if (argEnd >= argStart) {
-                commandParts.emplace_back(argStart, argEnd - argStart);
+
+                // Skip standalone "=" — it's the INI assignment separator (key = value),
+                // never a meaningful command argument.
+                if (argEnd > argStart && !(argEnd - argStart == 1 && *argStart == '=')) {
+                    commandParts.emplace_back(argStart, argEnd - argStart);
+                }
             }
         }
         
@@ -2208,56 +1405,41 @@ namespace ult {
     std::vector<std::pair<std::string, std::vector<std::vector<std::string>>>> loadOptionsFromIni(const std::string& packageIniPath) {
         auto fileMutex = getFileMutex(packageIniPath);
         std::shared_lock<std::shared_mutex> lock(*fileMutex);
-
-    #if !USING_FSTREAM_DIRECTIVE
+        
         FILE* packageFile = fopen(packageIniPath.c_str(), "r");
-        if (!packageFile) return {}; // Return empty vector if file can't be opened
+        if (!packageFile) return {};
         
         std::vector<std::pair<std::string, std::vector<std::vector<std::string>>>> options;
+        options.reserve(32); // Reserve reasonable capacity
         
-        char line[1024];
+        auto bufferPtr = std::make_unique<char[]>(1024);
+        char* buffer = bufferPtr.get();
         std::string currentSection;
         std::vector<std::vector<std::string>> sectionCommands;
-        std::string strLine;
-        
-        size_t len;
-        //const char* start;
-        //const char* end;
+        sectionCommands.reserve(16);
     
-        while (fgets(line, sizeof(line), packageFile)) {
-            // More efficient newline removal
-            len = strlen(line);
-            if (len > 0 && line[len-1] == '\n') {
-                line[len-1] = '\0';
-                --len;
-                if (len > 0 && line[len-1] == '\r') {
-                    line[len-1] = '\0';
-                    --len;
-                }
+        while (fgets(buffer, 1024, packageFile)) {
+            size_t len = strlen(buffer);
+            
+            // Strip trailing newline/carriage return
+            if (len > 0 && buffer[len-1] == '\n') {
+                if (--len > 0 && buffer[len-1] == '\r') --len;
             }
             
-            // Early exit for empty lines
-            if (len == 0) continue;
+            if (len == 0 || buffer[0] == '#') continue;
             
-            // Check for comments early (most efficient check)
-            if (line[0] == '#') continue;
-            
-            // Assign the processed line
-            strLine.assign(line, len);
-    
-            if (strLine[0] == '[' && strLine.back() == ']') { // Section headers
+            // Section header
+            if (buffer[0] == '[' && buffer[len-1] == ']') {
                 if (!currentSection.empty()) {
                     options.emplace_back(std::move(currentSection), std::move(sectionCommands));
-                    //sectionCommands.clear();
-                    //sectionCommands.shrink_to_fit(); // Free capacity after move
+                    sectionCommands.clear();
+                    sectionCommands.reserve(16);
                 }
-                currentSection.assign(strLine, 1, strLine.size() - 2);
-            } else if (!currentSection.empty()) { // Command lines within sections
-                sectionCommands.push_back(parseCommandLine(strLine));
+                currentSection.assign(buffer + 1, len - 2);
+            } else if (!currentSection.empty()) {
+                // Parse command directly from buffer - avoid string construction
+                sectionCommands.push_back(parseCommandLine(std::string(buffer, len)));
             }
-
-            // Clear strLine content to free string memory
-            strLine.clear();
         }
     
         if (!currentSection.empty()) {
@@ -2265,45 +1447,7 @@ namespace ult {
         }
         
         fclose(packageFile);
-    #else
-        std::ifstream packageFile(packageIniPath);
-        if (!packageFile) return {}; // Return empty vector if file can't be opened
-    
-        std::vector<std::pair<std::string, std::vector<std::vector<std::string>>>> options;
-        
-        std::string line, currentSection;
-        std::vector<std::vector<std::string>> sectionCommands;
-    
-        while (std::getline(packageFile, line)) {
-            // Remove carriage return if present (getline already removes \n)
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-    
-            // Early exits for empty lines and comments
-            if (line.empty() || line[0] == '#') continue;
-    
-            if (line[0] == '[' && line.back() == ']') { // Section headers
-                if (!currentSection.empty()) {
-                    options.emplace_back(std::move(currentSection), std::move(sectionCommands));
-                    //sectionCommands.clear();
-                    //sectionCommands.shrink_to_fit(); // Free capacity after move
-                }
-                currentSection.assign(line, 1, line.size() - 2);
-            } else if (!currentSection.empty()) { // Command lines within sections
-                sectionCommands.push_back(parseCommandLine(line));
-            }
-            // Clear line content to reuse capacity
-            line.clear();
-        }
-    
-        if (!currentSection.empty()) {
-            options.emplace_back(std::move(currentSection), std::move(sectionCommands));
-        }
-        
-        packageFile.close();
-    #endif
-    
+
         return options;
     }
 
@@ -2319,99 +1463,51 @@ namespace ult {
     std::vector<std::vector<std::string>> loadSpecificSectionFromIni(const std::string& packageIniPath, const std::string& sectionName) {
         auto fileMutex = getFileMutex(packageIniPath);
         std::shared_lock<std::shared_mutex> lock(*fileMutex);
-
-    #if !USING_FSTREAM_DIRECTIVE
-        FILE* packageFile = fopen(packageIniPath.c_str(), "r");
         
-        if (!packageFile) return {}; // Return empty vector if file can't be opened
+        FILE* packageFile = fopen(packageIniPath.c_str(), "r");
+        if (!packageFile) return {};
         
         std::vector<std::vector<std::string>> sectionCommands;
+        sectionCommands.reserve(16);
         
-        char line[1024];
-        std::string currentSection;
+        auto bufferPtr = std::make_unique<char[]>(1024);
+        char* buffer = bufferPtr.get();
         bool inTargetSection = false;
-        std::string strLine;
         
-        size_t len;
-        
-        while (fgets(line, sizeof(line), packageFile)) {
-            // More efficient newline removal
-            len = strlen(line);
-            if (len > 0 && line[len-1] == '\n') {
-                line[len-1] = '\0';
-                --len;
-                if (len > 0 && line[len-1] == '\r') {
-                    line[len-1] = '\0';
-                    --len;
-                }
+        while (fgets(buffer, 1024, packageFile)) {
+            size_t len = strlen(buffer);
+            
+            // Strip trailing newline/carriage return
+            if (len > 0 && buffer[len-1] == '\n') {
+                if (--len > 0 && buffer[len-1] == '\r') --len;
             }
             
-            // Early exit for empty lines
-            if (len == 0) continue;
+            if (len == 0 || buffer[0] == '#') continue;
             
-            // Check for comments early (most efficient check)
-            if (line[0] == '#') continue;
-            
-            // Assign the processed line
-            strLine.assign(line, len);
-    
-            if (strLine[0] == '[' && strLine.back() == ']') { // Section headers
-                currentSection.assign(strLine, 1, strLine.size() - 2);
-                inTargetSection = (currentSection == sectionName); // Check if this is the target section
-                
-                // Early exit optimization: if we were in target section and hit a new section, we're done
-                if (!inTargetSection && !sectionCommands.empty()) {
-                    break; // Found target section and processed it, no need to continue
+            // Section header
+            if (buffer[0] == '[' && buffer[len-1] == ']') {
+                if (len > 2) {
+                    size_t sectionLen = len - 2;
+                    
+                    // Direct comparison without constructing string
+                    bool isTarget = (sectionLen == sectionName.length() && 
+                                    std::memcmp(buffer + 1, sectionName.data(), sectionLen) == 0);
+                    
+                    // Early exit: found target section and now leaving it
+                    if (inTargetSection && !isTarget) {
+                        break;
+                    }
+                    
+                    inTargetSection = isTarget;
                 }
-            } else if (inTargetSection) { // Only parse commands within the target section
-                sectionCommands.push_back(parseCommandLine(strLine));
+            } else if (inTargetSection) {
+                sectionCommands.push_back(parseCommandLine(std::string(buffer, len)));
             }
-
-            // Clear strings to reuse capacity
-            strLine.clear();
-            currentSection.clear();
         }
     
         fclose(packageFile);
-    #else
-        std::ifstream packageFile(packageIniPath);
-        
-        if (!packageFile) return {}; // Return empty vector if file can't be opened
-        
-        std::string line, currentSection;
-        std::vector<std::vector<std::string>> sectionCommands;
-        bool inTargetSection = false;
     
-        while (std::getline(packageFile, line)) {
-            // Remove carriage return if present (getline already removes \n)
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-    
-            // Early exits for empty lines and comments
-            if (line.empty() || line[0] == '#') continue;
-    
-            if (line[0] == '[' && line.back() == ']') { // Section headers
-                currentSection.assign(line, 1, line.size() - 2);
-                inTargetSection = (currentSection == sectionName); // Check if this is the target section
-                
-                // Early exit optimization: if we were in target section and hit a new section, we're done
-                if (!inTargetSection && !sectionCommands.empty()) {
-                    break; // Found target section and processed it, no need to continue
-                }
-            } else if (inTargetSection) { // Only parse commands within the target section
-                sectionCommands.push_back(parseCommandLine(line));
-            }
-
-            // Clear strings to reuse capacity
-            strLine.clear();
-            currentSection.clear();
-        }
-    
-        packageFile.close();
-    #endif
-    
-        return sectionCommands; // Return only the commands from the target section
+        return sectionCommands;
     }
     
 
@@ -2427,39 +1523,184 @@ namespace ult {
     void saveIniFileData(const std::string& filePath, const std::map<std::string, std::map<std::string, std::string>>& data) {
         auto fileMutex = getFileMutex(filePath);
         std::unique_lock<std::shared_mutex> lock(*fileMutex);
-
-        #if !USING_FSTREAM_DIRECTIVE
+        
         FILE* file = fopen(filePath.c_str(), "w");
         if (!file) {
-            // Handle error: could not open file
             return;
         }
     
+        // Use larger buffer for better write performance
+        auto writeBuffer = std::make_unique<char[]>(4096);
+        setvbuf(file, writeBuffer.get(), _IOFBF, 4096);
+        
+        std::string buffer;
+        buffer.reserve(2048); // Pre-allocate buffer
+        
         for (const auto& section : data) {
-            fprintf(file, "[%s]\n", section.first.c_str());
+            buffer.clear();
+            
+            // Build section header
+            buffer += '[';
+            buffer += section.first;
+            buffer += "]\n";
+            
+            // Build all key-value pairs for this section
             for (const auto& kv : section.second) {
-                fprintf(file, "%s=%s\n", kv.first.c_str(), kv.second.c_str());
+                buffer += kv.first;
+                buffer += '=';
+                buffer += kv.second;
+                buffer += '\n';
             }
-            fputc('\n', file); // Separate sections with a newline
+            buffer += '\n'; // Section separator
+            
+            // Write entire section at once
+            fwrite(buffer.data(), 1, buffer.size(), file);
         }
     
         fclose(file);
-        #else
-        std::ofstream file(filePath);
-        if (!file.is_open()) {
-            // Handle error: could not open file
-            return;
-        }
-    
-        for (const auto& section : data) {
-            file << "[" << section.first << "]\n";
-            for (const auto& kv : section.second) {
-                file << kv.first << "=" << kv.second << "\n";
-            }
-            file << "\n"; // Separate sections with a newline
-        }
-    
-        file.close();
-        #endif
     }
+
+
+
+    enum class KeyOp { ADD, REMOVE };
+    
+    /**
+     * @brief Internal helper for pattern-based key operations.
+     * Section-buffered approach for clean formatting with minimal code size.
+     */
+    void processKeysInMatchingSections(const std::string& filePath, const std::string& patternKey,
+                                       const std::string& targetKey, const std::string& value,
+                                       KeyOp operation) {
+        auto fileMutex = getFileMutex(filePath);
+        std::unique_lock<std::shared_mutex> lock(*fileMutex);
+        
+        const std::string tempPath = filePath + ".tmp";
+        const bool matchAll = patternKey.empty();
+        
+        FILE* in = fopen(filePath.c_str(), "r");
+        if (!in) return;
+        FILE* out = fopen(tempPath.c_str(), "w");
+        if (!out) { fclose(in); return; }
+        
+        char buf[1024];
+        std::vector<std::string> section;
+        bool inMatch = matchAll;
+        size_t patIdx = SIZE_MAX, tgtIdx = SIZE_MAX;
+        size_t len;
+        
+        while (fgets(buf, sizeof(buf), in)) {
+            len = strlen(buf);
+            if (len > 0 && buf[len-1] == '\n') buf[--len] = '\0';
+            if (len > 0 && buf[len-1] == '\r') buf[--len] = '\0';
+            
+            std::string line(buf), tl = line;
+            trim(tl);
+            
+            if (!tl.empty() && tl[0] == '[' && tl.back() == ']') {
+                // Flush previous section
+                if (!section.empty() && inMatch) {
+                    if (operation == KeyOp::ADD) {
+                        // If target exists, update it in place; otherwise insert after pattern
+                        size_t insertAt = (tgtIdx != SIZE_MAX) ? SIZE_MAX : (matchAll ? section.size() : patIdx + 1);
+                        for (size_t i = 0; i < section.size(); ++i) {
+                            if (i == tgtIdx) {
+                                fprintf(out, "%s=%s\n", targetKey.c_str(), value.c_str());
+                            } else {
+                                fprintf(out, "%s\n", section[i].c_str());
+                            }
+                            if (i + 1 == insertAt) {
+                                fprintf(out, "%s=%s\n", targetKey.c_str(), value.c_str());
+                            }
+                        }
+                    } else if (operation == KeyOp::REMOVE) {
+                        for (size_t i = 0; i < section.size(); ++i) {
+                            if (i != tgtIdx) fprintf(out, "%s\n", section[i].c_str());
+                        }
+                    }
+                } else {
+                    for (const auto& l : section) fprintf(out, "%s\n", l.c_str());
+                }
+                
+                section.clear();
+                fprintf(out, "%s\n", buf);
+                inMatch = matchAll;
+                patIdx = tgtIdx = SIZE_MAX;
+                continue;
+            }
+            
+            size_t eq = tl.find('=');
+            if (eq != std::string::npos) {
+                std::string k(tl, 0, eq);
+                trim(k);
+                if (!matchAll && k == patternKey) { inMatch = true; patIdx = section.size(); }
+                if (k == targetKey) tgtIdx = section.size();
+            }
+            
+            section.push_back(buf);
+        }
+        
+        // Flush last section
+        if (!section.empty() && inMatch) {
+            if (operation == KeyOp::ADD) {
+                size_t insertAt = (tgtIdx != SIZE_MAX) ? SIZE_MAX : (matchAll ? section.size() : patIdx + 1);
+                for (size_t i = 0; i < section.size(); ++i) {
+                    if (i == tgtIdx) {
+                        fprintf(out, "%s=%s\n", targetKey.c_str(), value.c_str());
+                    } else {
+                        fprintf(out, "%s\n", section[i].c_str());
+                    }
+                    if (i + 1 == insertAt) {
+                        fprintf(out, "%s=%s\n", targetKey.c_str(), value.c_str());
+                    }
+                }
+            } else if (operation == KeyOp::REMOVE) {
+                for (size_t i = 0; i < section.size(); ++i) {
+                    if (i != tgtIdx) fprintf(out, "%s\n", section[i].c_str());
+                }
+            }
+        } else {
+            for (const auto& l : section) fprintf(out, "%s\n", l.c_str());
+        }
+        
+        fclose(in);
+        fclose(out);
+        
+        std::remove(filePath.c_str());
+        std::rename(tempPath.c_str(), filePath.c_str());
+    }
+
+
+    /**
+     * @brief Adds a key-value pair to all sections that contain a specified pattern key.
+     *
+     * If patternKey is empty, the key-value pair will be added to ALL sections.
+     * If patternKey is specified, only sections containing that key will be modified.
+     *
+     * @param filePath The path to the INI file.
+     * @param patternKey The key to search for (empty = all sections).
+     * @param newKey The new key to add.
+     * @param newValue The value for the new key.
+     */
+    void addKeyToMatchingSections(const std::string& filePath, const std::string& patternKey, 
+                                   const std::string& newKey, const std::string& newValue) {
+        processKeysInMatchingSections(filePath, patternKey, newKey, newValue, KeyOp::ADD);
+    }
+
+    
+    /**
+     * @brief Removes a key from all sections that contain a specified pattern key.
+     *
+     * If patternKey is empty, the key will be removed from ALL sections.
+     * If patternKey is specified, only sections containing that key will have keyToRemove deleted.
+     *
+     * @param filePath The path to the INI file.
+     * @param patternKey The key to search for (empty = all sections).
+     * @param keyToRemove The key to remove from matching sections.
+     */
+    void removeKeyFromMatchingSections(const std::string& filePath, const std::string& patternKey, 
+                                        const std::string& keyToRemove) {
+        processKeysInMatchingSections(filePath, patternKey, keyToRemove, "", KeyOp::REMOVE);
+    }
+
+
 }
